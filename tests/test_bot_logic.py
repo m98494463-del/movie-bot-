@@ -72,6 +72,36 @@ class NavigationAndActionTests(unittest.TestCase):
 
 
 class FamilyAndDiscoveryTests(unittest.TestCase):
+    def test_random_by_rating_uses_tmdb_parameter_name(self):
+        client = movie_bot.TMDbClient("test-key")
+        captured = {}
+        def fake_get(path, params=None, use_cache=True):
+            captured["path"] = path
+            captured["params"] = params
+            return {"results": [{"id": 123}]}
+        client._get = fake_get
+        result = client.get_random_by_rating("7.5")
+        self.assertEqual(123, result["id"])
+        self.assertEqual("7.5", captured["params"]["vote_average.gte"])
+        self.assertNotIn("vote_average_gte", captured["params"])
+
+    def test_tv_external_id_uses_tv_link(self):
+        rendered = movie_bot._format_external_ids({"id": 99}, "anime_tv")
+        self.assertIn("themoviedb.org/tv/99", rendered)
+        self.assertNotIn("themoviedb.org/movie/99", rendered)
+
+    def test_menu_navigation_resets_stale_interaction_modes(self):
+        user_data = {"awaiting_broadcast": True, "awaiting_person_search": True}
+        movie_bot._reset_pending_interaction_state(user_data, "home")
+        self.assertNotIn("awaiting_broadcast", user_data)
+        self.assertNotIn("awaiting_person_search", user_data)
+
+    def test_person_menu_preserves_person_search_mode_until_requested(self):
+        user_data = {"awaiting_broadcast": True, "awaiting_person_search": True}
+        movie_bot._reset_pending_interaction_state(user_data, "person")
+        self.assertNotIn("awaiting_broadcast", user_data)
+        self.assertTrue(user_data["awaiting_person_search"])
+
     def test_family_mode_persists_in_user_settings(self):
         import tempfile
         from pathlib import Path

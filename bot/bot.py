@@ -801,7 +801,10 @@ class TMDbClient:
         return self._discover_random(primary_release_year=year)
 
     def get_random_by_rating(self, min_rating: str) -> Optional[dict[str, Any]]:
-        return self._discover_random(vote_average_gte=min_rating, sort_by="vote_average.desc")
+        return self._discover_random(**{
+            "vote_average.gte": min_rating,
+            "sort_by": "vote_average.desc",
+        })
 
 
 # =========================================================================
@@ -927,14 +930,17 @@ def _format_keywords(keywords: list[dict]) -> str:
     return f"🏷 <b>Keywords:</b> {names}\n"
 
 
-def _format_external_ids(external_ids: dict[str, Any]) -> str:
+def _format_external_ids(
+    external_ids: dict[str, Any], media_type: str = "movie"
+) -> str:
     links = []
     imdb = external_ids.get("imdb_id")
     if imdb:
         links.append(f'<a href="https://www.imdb.com/title/{imdb}">🎬 IMDb</a>')
     tmdb = external_ids.get("id")
     if tmdb:
-        links.append(f'<a href="https://www.themoviedb.org/movie/{tmdb}">📊 TMDb</a>')
+        tmdb_kind = "tv" if media_type in ("tv", "anime_tv") else "movie"
+        links.append(f'<a href="https://www.themoviedb.org/{tmdb_kind}/{tmdb}">📊 TMDb</a>')
     return " | ".join(links) + "\n" if links else ""
 
 
@@ -1032,7 +1038,7 @@ def format_movie_caption(
     external_ids = item.get("external_ids", {})
     if not external_ids and "id" in item:
         external_ids = {"id": item["id"]}
-    links_line = _format_external_ids(external_ids)
+    links_line = _format_external_ids(external_ids, media_type)
 
     # Providers
     providers_line = ""
@@ -1844,8 +1850,9 @@ async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYP
     if action is None:
         return
 
-    # Leave any pending person-search mode when the user changes navigation.
+    # Navigation buttons exit any pending one-shot interaction.
     context.user_data.pop("awaiting_person_search", None)
+    context.user_data.pop("awaiting_broadcast", None)
 
     telegram_id = update.effective_user.id
     tmdb: TMDbClient = context.bot_data["tmdb"]
@@ -1892,10 +1899,18 @@ async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYP
         await message.reply_text("⚠️ سرویس فیلم موقتاً در دسترس نیست. کمی بعد دوباره امتحان کن.")
 
 
+def _reset_pending_interaction_state(user_data: dict[str, Any], action: str) -> None:
+    """Cancel stale one-shot modes when the user navigates to another menu."""
+    user_data.pop("awaiting_broadcast", None)
+    if action != "person":
+        user_data.pop("awaiting_person_search", None)
+
+
 async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
     action = query.data.split(":", 1)[1]
+    _reset_pending_interaction_state(context.user_data, action)
+    await query.answer()
     tmdb: TMDbClient = context.bot_data["tmdb"]
     db: Database = context.bot_data["db"]
     telegram_id = query.from_user.id
@@ -2008,9 +2023,10 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "top_rated":
-            movies = (await asyncio.to_thread(tmdb.get_top_rated))[:8]
+            movies = await asyncio.to_thread(tmdb.get_top_rated)
             if family_mode:
                 movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
+            movies = movies[:8]
             if not movies:
                 await query.message.reply_text("فیلم برتر با رده‌بندی خانوادگی پیدا نشد.")
                 return
@@ -2021,9 +2037,10 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "now_playing":
-            movies = (await asyncio.to_thread(tmdb.get_now_playing))[:8]
+            movies = await asyncio.to_thread(tmdb.get_now_playing)
             if family_mode:
                 movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
+            movies = movies[:8]
             if not movies:
                 await query.message.reply_text("فیلم خانوادگیِ در حال اکران پیدا نشد.")
                 return
@@ -2034,9 +2051,10 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "upcoming":
-            movies = (await asyncio.to_thread(tmdb.get_upcoming))[:8]
+            movies = await asyncio.to_thread(tmdb.get_upcoming)
             if family_mode:
                 movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
+            movies = movies[:8]
             if not movies:
                 await query.message.reply_text("فیلم خانوادگیِ به‌زودی با رده‌بندی مشخص پیدا نشد.")
                 return
@@ -2795,6 +2813,13 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     tmdb: TMDbClient = context.bot_data["tmdb"]
     db: Database = context.bot_data["db"]
 
+    # Navigation buttons take precedence over a pending broadcast. This makes
+    # the bottom bar a reliable way to cancel the one-shot broadcast prompt.
+    if query_text in NAVIGATION_ACTIONS:
+        context.user_data.pop("awaiting_broadcast", None)
+        await on_navigation_button(update, context)
+        return
+
     # Handle admin broadcast
     if context.user_data.get("awaiting_broadcast"):
         context.user_data["awaiting_broadcast"] = False
@@ -2817,11 +2842,6 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"📢 Broadcast complete.\n✅ Sent: {sent}\n❌ Failed: {failed}",
             reply_markup=back_to_menu_keyboard(),
         )
-        return
-
-    # Handle persistent bottom navigation before treating text as a movie title.
-    if query_text in NAVIGATION_ACTIONS:
-        await on_navigation_button(update, context)
         return
 
     # Handle person search
@@ -2934,6 +2954,12 @@ async def on_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     tmdb: TMDbClient = context.bot_data["tmdb"]
+    db: Database = context.bot_data["db"]
+    inline_user = update.effective_user
+    settings = db.get_user_settings(inline_user.id) if inline_user else None
+    family_mode = bool(settings["family_mode"]) if settings else False
+    adult_filter = bool(settings["adult_filter"]) if settings else True
+    allow_adult = not adult_filter and not family_mode
     articles = []
 
     # The "Share" button on a movie card sends "id<movie_id>" as the inline
@@ -2944,6 +2970,12 @@ async def on_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         try:
             movie = await asyncio.to_thread(tmdb.get_movie_details, movie_id)
         except TMDbError:
+            movie = None
+        if movie and family_mode and not _has_family_movie_rating(
+            movie.get("release_dates", {}).get("results", [])
+        ):
+            movie = None
+        if movie and adult_filter and movie.get("adult"):
             movie = None
         if movie:
             title = movie.get("title") or "Untitled"
@@ -2967,8 +2999,13 @@ async def on_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     try:
-        data = await asyncio.to_thread(tmdb.search_movies, raw_query)
-        results = data.get("results", [])[:10]
+        data = await asyncio.to_thread(
+            tmdb.search_movies, raw_query, include_adult=allow_adult
+        )
+        results = data.get("results", [])
+        if family_mode:
+            results = await asyncio.to_thread(tmdb.filter_family_movies, results)
+        results = results[:10]
     except TMDbError:
         return
 
