@@ -614,7 +614,7 @@ class TMDbClient:
             "page": random.randint(1, 5),
         }
         if family_mode:
-            params.update(certification_country="US", certification.lte="PG", include_adult="false")
+            params.update({"certification_country": "US", "certification.lte": "PG", "include_adult": "false"})
         results = self._get("/discover/movie", params=params).get("results", [])
         return random.choice(results) if results else None
 
@@ -626,7 +626,7 @@ class TMDbClient:
             "page": random.randint(1, 5),
         }
         if family_mode:
-            params.update(certification_country="US", certification.lte="PG", include_adult="false")
+            params.update({"certification_country": "US", "certification.lte": "PG", "include_adult": "false"})
         results = self._get("/discover/movie", params=params).get("results", [])
         return random.choice(results) if results else None
 
@@ -774,7 +774,7 @@ class TMDbClient:
     def get_random_by_genre(self, genre_id: str, family_mode: bool = False) -> Optional[dict[str, Any]]:
         params: dict[str, Any] = {"with_genres": genre_id}
         if family_mode:
-            params.update(certification_country="US", certification.lte="PG", include_adult="false")
+            params.update({"certification_country": "US", "certification.lte": "PG", "include_adult": "false"})
         return self._discover_random(**params)
 
     def get_random_by_company(self, company_id: str) -> Optional[dict[str, Any]]:
@@ -880,8 +880,8 @@ def _format_tv_certification(results: list[dict]) -> str:
             label = {"TV-Y": "مناسب خردسالان", "TV-Y7": "۷+",
                      "TV-G": "همه سنین", "TV-PG": "با راهنمایی والدین",
                      "TV-14": "۱۴+", "TV-MA": "۱۸+"}.get(value, f"رده‌بندی {value}")
-        return f"👨‍👩‍👧‍👦 <b>رده سنی سریال:</b> {_e(label)}\\n"
-    return "ℹ️ <b>رده سنی سریال:</b> نامشخص\\n"
+        return f"👨‍👩‍👧‍👦 <b>رده سنی سریال:</b> {_e(label)}\n"
+    return "ℹ️ <b>رده سنی سریال:</b> نامشخص\n"
 
 
 def _format_certification(release_dates: list[dict], region: str = "US") -> str:
@@ -902,8 +902,8 @@ def _format_certification(release_dates: list[dict], region: str = "US") -> str:
                          "U": "همه سنین", "12": "۱۲+", "15": "۱۵+", "18": "۱۸+"}.get(
                              cert, f"رده‌بندی {cert}"
                          )
-            return f"🔞 <b>رده سنی پیشنهادی:</b> {_e(label)}\\n"
-    return "ℹ️ <b>رده سنی:</b> نامشخص\\n"
+            return f"🔞 <b>رده سنی پیشنهادی:</b> {_e(label)}\n"
+    return "ℹ️ <b>رده سنی:</b> نامشخص\n"
 
 
 def _format_keywords(keywords: list[dict]) -> str:
@@ -1087,7 +1087,7 @@ def translate_review_to_persian(text: str) -> Optional[str]:
     """Translate a TMDb review to Persian; fall back cleanly if translation is unavailable."""
     if not text or not text.strip():
         return None
-    if any("\\u0600" <= char <= "\\u06FF" for char in text):
+    if any("\u0600" <= char <= "\u06FF" for char in text):
         return text
     try:
         response = requests.get(
@@ -1116,7 +1116,7 @@ def format_review(review: dict[str, Any]) -> str:
         content = content[:797] + "..."
     rating_str = f"⭐ {rating}/10" if rating else ""
     note = "🇮🇷 ترجمه فارسی" if translated else "🌐 متن اصلی (ترجمه خودکار در دسترس نبود یا متن فارسی بود)"
-    return f"📝 <b>نقد {author}</b> {rating_str}\\n<i>{note}</i>\\n\\n{content}"
+    return f"📝 <b>نقد {author}</b> {rating_str}\n<i>{note}</i>\n\n{content}"
 
 
 def format_season_caption(season: dict[str, Any], tv_title: str) -> str:
