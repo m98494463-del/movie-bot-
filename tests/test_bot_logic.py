@@ -137,7 +137,7 @@ class ScreenLifecycleTests(unittest.IsolatedAsyncioTestCase):
             query.edit_message_text.assert_awaited_once()
             query.message.reply_text.assert_not_awaited()
 
-class ScreenLifecycleTests(unittest.IsolatedAsyncioTestCase):
+class CommandScreenLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_reply_replacing_screen_deletes_previous_and_remembers_new(self):
         from unittest.mock import AsyncMock
         sent_message = SimpleNamespace(message_id=16)
