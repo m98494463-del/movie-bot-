@@ -1935,7 +1935,8 @@ async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYP
                 movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
             movies = movies[:8]
             if not movies:
-                await message.reply_text("فعلاً فیلم ترندی پیدا نشد.")
+                sent = await message.reply_text("فعلاً فیلم ترندی پیدا نشد.")
+                await _remember_screen(context, sent)
                 return
             sent = await message.reply_text(
                 add_bot_footer("🔥 <b>فیلم‌های ترند این هفته</b>\nبرای دیدن جزئیات، یکی را انتخاب کن:"),
@@ -1950,7 +1951,8 @@ async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYP
             await _remember_screen(context, sent)
     except TMDbError as exc:
         log.error("Bottom navigation action '%s' failed: %s", action, exc)
-        await message.reply_text("⚠️ سرویس فیلم موقتاً در دسترس نیست. کمی بعد دوباره امتحان کن.")
+        sent = await message.reply_text("⚠️ سرویس فیلم موقتاً در دسترس نیست. کمی بعد دوباره امتحان کن.")
+        await _remember_screen(context, sent)
 
 
 def _reset_pending_interaction_state(user_data: dict[str, Any], action: str) -> None:
@@ -2551,10 +2553,6 @@ async def on_mood_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await _replace_callback_text(query, context, "برای این وایب فعلاً فیلمی پیدا نشد؛ یه حال‌وهوای دیگه رو امتحان کن.", reply_markup=mood_keyboard())
         return
 
-    await _replace_callback_text(query, context, 
-        f"{mood['emoji']} <b>وایب انتخابی تو: {mood['title']}</b>",
-        parse_mode=ParseMode.HTML,
-    )
     await _send_movie(
         query, context, movie, query.from_user.id,
         refresh_callback=f"mood:{mood_key}",
