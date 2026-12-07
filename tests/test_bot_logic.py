@@ -66,7 +66,7 @@ class NavigationAndActionTests(unittest.TestCase):
         self.assertTrue(keyboard.resize_keyboard)
 
     def test_title_is_extracted_from_movie_card_caption(self):
-        message = SimpleNamespace(caption="🎬 Dune: Part Two (2024)\\n⭐ 8.3/10", text=None)
+        message = SimpleNamespace(caption="🎬 Dune: Part Two (2024)\n⭐ 8.3/10", text=None)
         self.assertEqual("Dune: Part Two", movie_bot._title_from_movie_message(message, 101))
 
 
