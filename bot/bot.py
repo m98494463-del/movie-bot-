@@ -53,6 +53,7 @@ from telegram import (
     InputTextMessageContent,
 )
 from telegram.constants import ParseMode
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -1716,6 +1717,50 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 # --- Shared send helpers ---
 
+async def _delete_callback_source(update_or_query) -> None:
+    """Remove an old inline screen when moving to a new result."""
+    if not hasattr(update_or_query, "data"):
+        return
+    message = getattr(update_or_query, "message", None)
+    if message is not None:
+        try:
+            await message.delete()
+        except Exception as exc:
+            log.debug("Could not delete previous callback screen: %s", exc)
+
+
+async def _remember_screen(context: ContextTypes.DEFAULT_TYPE, message):
+    message_id = getattr(message, "message_id", None)
+    if message_id is not None:
+        context.user_data["active_screen_message_id"] = message_id
+    return message
+
+
+async def _delete_previous_screen(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+    message_id = context.user_data.pop("active_screen_message_id", None)
+    if message_id is None:
+        return
+    try:
+        await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except Exception as exc:
+        log.debug("Could not delete previous screen %s: %s", message_id, exc)
+
+
+async def _replace_callback_text(query, context: ContextTypes.DEFAULT_TYPE, text: str, **kwargs):
+    """Edit a text screen in place; replace media cards with a single text screen."""
+    try:
+        edited = await query.edit_message_text(text=text, **kwargs)
+        return await _remember_screen(context, edited)
+    except BadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return None
+        log.debug("Replacing non-text callback screen: %s", exc)
+        await _delete_callback_source(query)
+        sent = await context.bot.send_message(chat_id=query.message.chat_id, text=text, **kwargs)
+        return await _remember_screen(context, sent)
+
+
+
 async def _send_movie(
     update_or_query,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1756,10 +1801,11 @@ async def _send_movie(
     chat = update_or_query.effective_chat if hasattr(update_or_query, "effective_chat") else None
     target_chat_id = chat.id if chat else update_or_query.message.chat_id
 
+    await _delete_callback_source(update_or_query)
     # One photo (poster) with the full caption — a separate backdrop photo
     # was dropped to keep this to a single image/request per view.
     if image:
-        await context.bot.send_photo(
+        sent = await context.bot.send_photo(
             chat_id=target_chat_id,
             photo=image,
             caption=caption,
@@ -1767,12 +1813,13 @@ async def _send_movie(
             reply_markup=keyboard,
         )
     else:
-        await context.bot.send_message(
+        sent = await context.bot.send_message(
             chat_id=target_chat_id,
             text=caption,
             parse_mode=ParseMode.HTML,
             reply_markup=keyboard,
         )
+    await _remember_screen(context, sent)
 
 
 async def _send_tv_or_anime(
@@ -1798,8 +1845,9 @@ async def _send_tv_or_anime(
     chat = update_or_query.effective_chat if hasattr(update_or_query, "effective_chat") else None
     target_chat_id = chat.id if chat else update_or_query.message.chat_id
 
+    await _delete_callback_source(update_or_query)
     if image:
-        await context.bot.send_photo(
+        sent = await context.bot.send_photo(
             chat_id=target_chat_id,
             photo=image,
             caption=caption,
@@ -1807,12 +1855,13 @@ async def _send_tv_or_anime(
             reply_markup=keyboard,
         )
     else:
-        await context.bot.send_message(
+        sent = await context.bot.send_message(
             chat_id=target_chat_id,
             text=caption,
             parse_mode=ParseMode.HTML,
             reply_markup=keyboard,
         )
+    await _remember_screen(context, sent)
 
 
 async def _send_person(update_or_query, context: ContextTypes.DEFAULT_TYPE, person: dict[str, Any]) -> None:
@@ -1822,8 +1871,9 @@ async def _send_person(update_or_query, context: ContextTypes.DEFAULT_TYPE, pers
     chat = update_or_query.effective_chat if hasattr(update_or_query, "effective_chat") else None
     target_chat_id = chat.id if chat else update_or_query.message.chat_id
 
+    await _delete_callback_source(update_or_query)
     if image:
-        await context.bot.send_photo(
+        sent = await context.bot.send_photo(
             chat_id=target_chat_id,
             photo=image,
             caption=caption,
@@ -1831,12 +1881,13 @@ async def _send_person(update_or_query, context: ContextTypes.DEFAULT_TYPE, pers
             reply_markup=back_to_menu_keyboard(),
         )
     else:
-        await context.bot.send_message(
+        sent = await context.bot.send_message(
             chat_id=target_chat_id,
             text=caption,
             parse_mode=ParseMode.HTML,
             reply_markup=back_to_menu_keyboard(),
         )
+    await _remember_screen(context, sent)
 
 
 # --- Menu button handler ---
@@ -1858,22 +1909,23 @@ async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYP
     tmdb: TMDbClient = context.bot_data["tmdb"]
     db: Database = context.bot_data["db"]
     family_mode = bool(db.get_user_settings(telegram_id)["family_mode"])
+    await _delete_previous_screen(context, message.chat_id)
 
     try:
         if action == "home":
-            await message.reply_text(
+            sent = await message.reply_text(
                 add_bot_footer(WELCOME_TEXT),
                 parse_mode=ParseMode.HTML,
                 reply_markup=main_menu_keyboard(),
             )
         elif action == "mood":
-            await message.reply_text(
+            sent = await message.reply_text(
                 add_bot_footer("🌈 <b>الان چه وایبی داری؟</b>\nیکی رو انتخاب کن تا یه فیلم متناسب پیدا کنیم:"),
                 parse_mode=ParseMode.HTML,
                 reply_markup=mood_keyboard(),
             )
         elif action == "search":
-            await message.reply_text(
+            sent = await message.reply_text(
                 "🔎 اسم فیلم را بفرست؛ جست‌وجو را همین‌جا انجام می‌دهم.",
                 reply_markup=navigation_keyboard(),
             )
@@ -1885,7 +1937,7 @@ async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYP
             if not movies:
                 await message.reply_text("فعلاً فیلم ترندی پیدا نشد.")
                 return
-            await message.reply_text(
+            sent = await message.reply_text(
                 add_bot_footer("🔥 <b>فیلم‌های ترند این هفته</b>\nبرای دیدن جزئیات، یکی را انتخاب کن:"),
                 parse_mode=ParseMode.HTML,
                 reply_markup=search_results_keyboard(movies, prefix="view"),
@@ -1894,6 +1946,8 @@ async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYP
             context.user_data["list_type"] = action
             context.user_data["list_page"] = 0
             await _render_paginated_list(message, context, telegram_id)
+        if action in ("home", "mood", "search", "trending") and 'sent' in locals():
+            await _remember_screen(context, sent)
     except TMDbError as exc:
         log.error("Bottom navigation action '%s' failed: %s", action, exc)
         await message.reply_text("⚠️ سرویس فیلم موقتاً در دسترس نیست. کمی بعد دوباره امتحان کن.")
@@ -1918,12 +1972,12 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     try:
         if action == "home":
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 add_bot_footer(WELCOME_TEXT), parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard()
             )
 
         elif action == "mood":
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 add_bot_footer("🌈 <b>الان چه وایبی داری؟</b>\nیکی رو انتخاب کن تا یه فیلم متناسب پیدا کنیم:"),
                 parse_mode=ParseMode.HTML,
                 reply_markup=mood_keyboard(),
@@ -1932,18 +1986,17 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         elif action == "hidden_gem":
             movie = await asyncio.to_thread(tmdb.get_hidden_gem, family_mode)
             if movie is None:
-                await query.message.reply_text("💎 فعلاً جواهر پنهانی پیدا نکردم؛ دوباره امتحان کن.", reply_markup=back_to_menu_keyboard())
+                await _replace_callback_text(query, context, "💎 فعلاً جواهر پنهانی پیدا نکردم؛ دوباره امتحان کن.", reply_markup=back_to_menu_keyboard())
                 return
-            await query.message.reply_text("💎 <b>یه جواهر پنهان برای تو پیدا کردم!</b>", parse_mode=ParseMode.HTML)
             await _send_movie(query, context, movie, telegram_id, refresh_callback="menu:hidden_gem", refresh_label="💎 یکی دیگه پیدا کن")
 
         elif action == "help":
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 add_bot_footer(HELP_TEXT), parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard()
             )
 
         elif action == "search":
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 "🔎 اسم فیلم را بفرست تا جست‌وجو کنم.",
                 reply_markup=navigation_keyboard(),
             )
@@ -1951,12 +2004,12 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         elif action == "random":
             movie = await asyncio.to_thread(tmdb.get_random_movie, family_mode)
             if movie is None:
-                await query.message.reply_text("😕 Couldn't find a movie right now, try again.")
+                await _replace_callback_text(query, context, "😕 Couldn't find a movie right now, try again.")
                 return
             await _send_movie(query, context, movie, telegram_id)
 
         elif action == "tv":
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 "📺 <b>دنیای سریال‌ها</b>\nژانر مورد علاقه‌ات را انتخاب کن:",
                 parse_mode=ParseMode.HTML,
                 reply_markup=series_genres_keyboard(),
@@ -1965,7 +2018,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         elif action == "tv_random":
             show = await asyncio.to_thread(tmdb.get_random_tv, family_mode)
             if show is None:
-                await query.message.reply_text("😕 سریالی با این رده‌بندی پیدا نشد؛ ژانر دیگری را امتحان کن.")
+                await _replace_callback_text(query, context, "😕 سریالی با این رده‌بندی پیدا نشد؛ ژانر دیگری را امتحان کن.")
                 return
             await _send_tv_or_anime(
                 query, context, show, "tv",
@@ -1973,7 +2026,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "anime":
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 "🎌 <b>دنیای انیمه</b>\nژانر مورد علاقه‌ات را انتخاب کن؛ این بخش روی سریال‌های انیمه‌ای ژاپنی تمرکز دارد:",
                 parse_mode=ParseMode.HTML,
                 reply_markup=anime_genres_keyboard(),
@@ -1985,7 +2038,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 pool = await asyncio.to_thread(tmdb.filter_family_movies, pool)
             pool = [item for item in pool if item.get("id") and item.get("title") and item.get("overview")]
             if len(pool) < 4:
-                await query.message.reply_text("برای این فیلتر سؤال کافی پیدا نشد؛ حالت خانوادگی را بررسی یا دوباره امتحان کن.")
+                await _replace_callback_text(query, context, "برای این فیلتر سؤال کافی پیدا نشد؛ حالت خانوادگی را بررسی یا دوباره امتحان کن.")
                 return
             options = random.sample(pool, 4)
             correct = random.choice(options)
@@ -1994,7 +2047,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             if len(overview) > 700:
                 overview = overview[:697] + "..."
             year = (correct.get("release_date") or "----")[:4]
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 f"🎯 <b>چالش سینمایی</b>\nاز روی خلاصه داستان حدس بزن اسم فیلم چیست.\n\n"
                 f"🧩 <b>خلاصه:</b> {overview}\n\n📅 سال انتشار: {year}\n"
                 "یکی از گزینه‌ها را انتخاب کن:",
@@ -2003,10 +2056,10 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "genres":
-            await query.message.reply_text("🎭 یک ژانر انتخاب کن:", reply_markup=genres_keyboard())
+            await _replace_callback_text(query, context, "🎭 یک ژانر انتخاب کن:", reply_markup=genres_keyboard())
 
         elif action == "collections":
-            await query.message.reply_text("🎬 یک مجموعه انتخاب کن:", reply_markup=collections_keyboard())
+            await _replace_callback_text(query, context, "🎬 یک مجموعه انتخاب کن:", reply_markup=collections_keyboard())
 
         elif action == "trending":
             movies = (await asyncio.to_thread(tmdb.get_trending, "movie", "week"))[:30]
@@ -2014,9 +2067,9 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
             movies = movies[:8]
             if not movies:
-                await query.message.reply_text("برای این فیلتر فیلم ترندِ دارای رده‌بندی خانوادگی پیدا نشد.")
+                await _replace_callback_text(query, context, "برای این فیلتر فیلم ترندِ دارای رده‌بندی خانوادگی پیدا نشد.")
                 return
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 add_bot_footer("🔥 <b>ترندهای این هفته</b>"),
                 parse_mode=ParseMode.HTML,
                 reply_markup=search_results_keyboard(movies, prefix="view"),
@@ -2028,9 +2081,9 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
             movies = movies[:8]
             if not movies:
-                await query.message.reply_text("فیلم برتر با رده‌بندی خانوادگی پیدا نشد.")
+                await _replace_callback_text(query, context, "فیلم برتر با رده‌بندی خانوادگی پیدا نشد.")
                 return
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 add_bot_footer("⭐ <b>برترین فیلم‌ها</b>"),
                 parse_mode=ParseMode.HTML,
                 reply_markup=search_results_keyboard(movies, prefix="view"),
@@ -2042,9 +2095,9 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
             movies = movies[:8]
             if not movies:
-                await query.message.reply_text("فیلم خانوادگیِ در حال اکران پیدا نشد.")
+                await _replace_callback_text(query, context, "فیلم خانوادگیِ در حال اکران پیدا نشد.")
                 return
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 add_bot_footer("🆕 <b>اکران‌شده‌ها</b>"),
                 parse_mode=ParseMode.HTML,
                 reply_markup=search_results_keyboard(movies, prefix="view"),
@@ -2056,9 +2109,9 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
             movies = movies[:8]
             if not movies:
-                await query.message.reply_text("فیلم خانوادگیِ به‌زودی با رده‌بندی مشخص پیدا نشد.")
+                await _replace_callback_text(query, context, "فیلم خانوادگیِ به‌زودی با رده‌بندی مشخص پیدا نشد.")
                 return
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 add_bot_footer("📅 <b>فیلم‌های به‌زودی</b>"),
                 parse_mode=ParseMode.HTML,
                 reply_markup=search_results_keyboard(movies, prefix="view"),
@@ -2077,12 +2130,12 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         elif action == "history":
             history = db.get_search_history(telegram_id, limit=10)
             if not history:
-                await query.message.reply_text(
+                await _replace_callback_text(query, context, 
                     "📜 No search history yet.", reply_markup=back_to_menu_keyboard()
                 )
                 return
             lines = [f"• {_e(row['query'])} — <i>{row['searched_at']}</i>" for row in history]
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 "📜 <b>Recent Searches:</b>\n\n" + "\n".join(lines),
                 parse_mode=ParseMode.HTML,
                 reply_markup=back_to_menu_keyboard(),
@@ -2090,7 +2143,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         elif action == "settings":
             settings = db.get_user_settings(telegram_id)
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 "⚙️ <b>Settings</b>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"], settings["family_mode"]),
@@ -2098,7 +2151,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         elif action == "person":
             context.user_data["awaiting_person_search"] = True
-            await query.message.reply_text(
+            await _replace_callback_text(query, context, 
                 "🔍 نام بازیگر یا کارگردان را وارد کنید:",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="menu:home")]]),
             )
@@ -2119,7 +2172,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 f"📈 <b>میانگین امتیاز:</b> {avg_str}\n"
                 f"🔎 <b>آخرین جست‌وجو:</b> {last_search}\n"
             )
-            await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard())
+            await _replace_callback_text(query, context, text, parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard())
 
         elif action == "export":
             favorites = db.list_favorites(telegram_id, limit=1000)
@@ -2132,17 +2185,20 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             for row in watchlist:
                 writer.writerow(["watchlist", row["movie_id"], row["title"]])
             data = output.getvalue().encode("utf-8")
-            await query.message.reply_document(
+            await _delete_callback_source(query)
+            sent = await context.bot.send_document(
+                chat_id=query.message.chat_id,
                 document=data,
                 filename="moviebot_export.csv",
                 caption="📤 <b>Your exported data</b>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=back_to_menu_keyboard(),
             )
+            await _remember_screen(context, sent)
 
     except TMDbError as exc:
         log.error("TMDb error in menu action '%s': %s", action, exc)
-        await query.message.reply_text("⚠️ Movie service is temporarily unavailable. Please try again shortly.")
+        await _replace_callback_text(query, context, "⚠️ Movie service is temporarily unavailable. Please try again shortly.")
 
 
 def saved_items_keyboard(
@@ -2167,7 +2223,7 @@ def saved_items_keyboard(
 
 
 async def _render_paginated_list(
-    message, context: ContextTypes.DEFAULT_TYPE, telegram_id: int
+    message, context: ContextTypes.DEFAULT_TYPE, telegram_id: int, query=None
 ) -> None:
     """Render saved titles as tappable buttons rather than a plain text list."""
     db: Database = context.bot_data["db"]
@@ -2187,22 +2243,22 @@ async def _render_paginated_list(
 
     total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     if not items:
-        await message.reply_text(
-            add_bot_footer(empty_text),
-            parse_mode=ParseMode.HTML,
-            reply_markup=back_to_menu_keyboard(),
-        )
-        return
+        text = add_bot_footer(empty_text)
+        markup = back_to_menu_keyboard()
+    else:
+        text = add_bot_footer(f"{header}\nبرای باز کردن جزئیات، روی اسم فیلم بزن:")
+        markup = saved_items_keyboard(items, page, total_pages, list_type)
 
-    await message.reply_text(
-        add_bot_footer(f"{header}\nبرای باز کردن جزئیات، روی اسم فیلم بزن:"),
-        parse_mode=ParseMode.HTML,
-        reply_markup=saved_items_keyboard(items, page, total_pages, list_type),
-    )
+    if query is not None:
+        await _replace_callback_text(query, context, text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    else:
+        await _delete_previous_screen(context, message.chat_id)
+        sent = await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        await _remember_screen(context, sent)
 
 
 async def _show_paginated_list(query, context: ContextTypes.DEFAULT_TYPE, telegram_id: int) -> None:
-    await _render_paginated_list(query.message, context, telegram_id)
+    await _render_paginated_list(query.message, context, telegram_id, query=query)
 
 
 # --- Favorite / Watchlist / Rating handlers ---
@@ -2275,7 +2331,6 @@ async def on_favorite_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
     action, movie_id_str = query.data.split(":", 1)
     movie_id = int(movie_id_str)
 
-    await query.answer()
     if action == "fav":
         title = _title_from_movie_message(query.message, movie_id)
         added = db.add_favorite(telegram_id, movie_id, title)
@@ -2285,7 +2340,7 @@ async def on_favorite_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
         notice = "از علاقه‌مندی‌ها حذف شد 💔"
 
     await _refresh_movie_action_keyboard(query, db, movie_id)
-    await query.message.reply_text(notice, reply_markup=navigation_keyboard())
+    await query.answer(notice, show_alert=False)
 
 
 async def on_watchlist_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2295,7 +2350,6 @@ async def on_watchlist_button(update: Update, context: ContextTypes.DEFAULT_TYPE
     action, movie_id_str = query.data.split(":", 1)
     movie_id = int(movie_id_str)
 
-    await query.answer()
     if action == "wl":
         title = _title_from_movie_message(query.message, movie_id)
         added = db.add_watchlist(telegram_id, movie_id, title)
@@ -2305,17 +2359,14 @@ async def on_watchlist_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         notice = "از واچ‌لیست حذف شد."
 
     await _refresh_movie_action_keyboard(query, db, movie_id)
-    await query.message.reply_text(notice, reply_markup=navigation_keyboard())
+    await query.answer(notice, show_alert=False)
 
 
 async def on_rating_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
     movie_id = int(query.data.split(":", 1)[1])
-    await query.message.reply_text(
-        "⭐ امتیاز خود را انتخاب کنید:",
-        reply_markup=rating_keyboard(movie_id),
-    )
+    await query.edit_message_reply_markup(reply_markup=rating_keyboard(movie_id))
 
 
 async def on_rating_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2329,11 +2380,7 @@ async def on_rating_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     db.add_rating(telegram_id, movie_id, rating)
     await query.answer(f"امتیاز {rating}/10 ثبت شد ⭐", show_alert=False)
-    await _refresh_movie_action_keyboard(query, db, movie_id)
-    await query.message.reply_text(
-        f"✅ امتیاز {rating}/10 ثبت شد.",
-        reply_markup=back_to_menu_keyboard(),
-    )
+    await _send_movie(query, context, {"id": movie_id}, telegram_id)
 
 
 # --- Similar / Recommendations / Reviews ---
@@ -2352,14 +2399,14 @@ async def on_similar_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             similar = await asyncio.to_thread(tmdb.filter_family_movies, similar)
     except TMDbError as exc:
         log.error("Failed to fetch similar movies for id=%s: %s", movie_id, exc)
-        await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
+        await _replace_callback_text(query, context, "⚠️ سرویس موقتاً در دسترس نیست.")
         return
 
     if not similar:
-        await query.message.reply_text("😕 مورد مشابهی پیدا نشد.")
+        await _replace_callback_text(query, context, "😕 مورد مشابهی پیدا نشد.")
         return
 
-    await query.message.reply_text(
+    await _replace_callback_text(query, context, 
         add_bot_footer("🧩 <b>فیلم‌های مشابه</b>"),
         parse_mode=ParseMode.HTML,
         reply_markup=search_results_keyboard(similar[:6], prefix="view"),
@@ -2380,14 +2427,14 @@ async def on_recommendation_button(update: Update, context: ContextTypes.DEFAULT
             recs = await asyncio.to_thread(tmdb.filter_family_movies, recs)
     except TMDbError as exc:
         log.error("Failed to fetch recommendations for id=%s: %s", movie_id, exc)
-        await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
+        await _replace_callback_text(query, context, "⚠️ سرویس موقتاً در دسترس نیست.")
         return
 
     if not recs:
-        await query.message.reply_text("😕 پیشنهادی پیدا نشد.")
+        await _replace_callback_text(query, context, "😕 پیشنهادی پیدا نشد.")
         return
 
-    await query.message.reply_text(
+    await _replace_callback_text(query, context, 
         add_bot_footer("🎯 <b>پیشنهادهای مرتبط</b>"),
         parse_mode=ParseMode.HTML,
         reply_markup=search_results_keyboard(recs[:6], prefix="view"),
@@ -2401,6 +2448,8 @@ async def on_reviews_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
     progress = await query.message.reply_text("⏳ دارم نقدهای این فیلم رو پیدا می‌کنم…")
+    await _delete_callback_source(query)
+    await _remember_screen(context, progress)
 
     try:
         # requests is synchronous; keep network access off Telegram's event loop.
@@ -2467,11 +2516,11 @@ async def on_genre_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         movie = await asyncio.to_thread(tmdb.get_random_by_genre, genre_id, family_mode)
     except TMDbError as exc:
         log.error("TMDb genre discover failed for genre=%s: %s", genre_id, exc)
-        await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
+        await _replace_callback_text(query, context, "⚠️ سرویس موقتاً در دسترس نیست.")
         return
 
     if movie is None:
-        await query.message.reply_text("😕 فیلمی در این ژانر پیدا نشد.")
+        await _replace_callback_text(query, context, "😕 فیلمی در این ژانر پیدا نشد.")
         return
 
     await _send_movie(query, context, movie, telegram_id)
@@ -2483,7 +2532,7 @@ async def on_mood_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     mood_key = query.data.split(":", 1)[1]
     mood = MOODS.get(mood_key)
     if mood is None:
-        await query.message.reply_text("این انتخاب معتبر نیست؛ دوباره وایبت رو انتخاب کن.", reply_markup=mood_keyboard())
+        await _replace_callback_text(query, context, "این انتخاب معتبر نیست؛ دوباره وایبت رو انتخاب کن.", reply_markup=mood_keyboard())
         return
 
     tmdb: TMDbClient = context.bot_data["tmdb"]
@@ -2495,14 +2544,14 @@ async def on_mood_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
     except TMDbError as exc:
         log.error("Mood discovery failed for mood=%s: %s", mood_key, exc)
-        await query.message.reply_text("⚠️ سرویس فیلم موقتاً در دسترس نیست. کمی بعد دوباره امتحان کن.")
+        await _replace_callback_text(query, context, "⚠️ سرویس فیلم موقتاً در دسترس نیست. کمی بعد دوباره امتحان کن.")
         return
 
     if movie is None:
-        await query.message.reply_text("برای این وایب فعلاً فیلمی پیدا نشد؛ یه حال‌وهوای دیگه رو امتحان کن.", reply_markup=mood_keyboard())
+        await _replace_callback_text(query, context, "برای این وایب فعلاً فیلمی پیدا نشد؛ یه حال‌وهوای دیگه رو امتحان کن.", reply_markup=mood_keyboard())
         return
 
-    await query.message.reply_text(
+    await _replace_callback_text(query, context, 
         f"{mood['emoji']} <b>وایب انتخابی تو: {mood['title']}</b>",
         parse_mode=ParseMode.HTML,
     )
@@ -2529,11 +2578,11 @@ async def on_collection_button(update: Update, context: ContextTypes.DEFAULT_TYP
             movie = await asyncio.to_thread(tmdb.get_random_by_crew, collection_id, family_mode)
     except TMDbError as exc:
         log.error("TMDb collection discover failed for %s=%s: %s", kind, collection_id, exc)
-        await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
+        await _replace_callback_text(query, context, "⚠️ سرویس موقتاً در دسترس نیست.")
         return
 
     if movie is None:
-        await query.message.reply_text("😕 فیلمی در این مجموعه پیدا نشد.")
+        await _replace_callback_text(query, context, "😕 فیلمی در این مجموعه پیدا نشد.")
         return
 
     await _send_movie(query, context, movie, telegram_id)
@@ -2550,13 +2599,13 @@ async def on_view_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         movie = await asyncio.to_thread(tmdb.get_movie_details, movie_id)
     except TMDbError as exc:
         log.error("Failed to fetch movie details for view id=%s: %s", movie_id, exc)
-        await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
+        await _replace_callback_text(query, context, "⚠️ سرویس موقتاً در دسترس نیست.")
         return
     db: Database = context.bot_data["db"]
     if db.get_user_settings(telegram_id)["family_mode"] and not _has_family_movie_rating(
         movie.get("release_dates", {}).get("results", [])
     ):
-        await query.message.reply_text(
+        await _replace_callback_text(query, context, 
             "🔞 این عنوان رده‌بندی تأییدشده مناسب خانواده ندارد یا اطلاعات سنی آن ثبت نشده است؛ در حالت خانوادگی نمایش داده نمی‌شود."
         )
         return
@@ -2575,10 +2624,10 @@ async def on_tv_genre_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
         show = await asyncio.to_thread(tmdb.get_random_tv_by_genre, genre_id, family_mode)
     except TMDbError as exc:
         log.error("TV genre discovery failed for genre=%s: %s", genre_id, exc)
-        await query.message.reply_text("⚠️ دریافت سریال‌ها موقتاً با خطا روبه‌رو شد.")
+        await _replace_callback_text(query, context, "⚠️ دریافت سریال‌ها موقتاً با خطا روبه‌رو شد.")
         return
     if show is None:
-        await query.message.reply_text(
+        await _replace_callback_text(query, context, 
             "برای این ژانر سریالی با رده‌بندی انتخاب‌شده پیدا نشد.",
             reply_markup=series_genres_keyboard(),
         )
@@ -2601,10 +2650,10 @@ async def on_anime_genre_button(update: Update, context: ContextTypes.DEFAULT_TY
         show = await asyncio.to_thread(tmdb.get_random_anime, genre_ids, family_mode)
     except TMDbError as exc:
         log.error("Anime series discovery failed for genres=%s: %s", genre_ids, exc)
-        await query.message.reply_text("⚠️ دریافت انیمه موقتاً با خطا روبه‌رو شد؛ دوباره امتحان کن.")
+        await _replace_callback_text(query, context, "⚠️ دریافت انیمه موقتاً با خطا روبه‌رو شد؛ دوباره امتحان کن.")
         return
     if show is None:
-        await query.message.reply_text(
+        await _replace_callback_text(query, context, 
             "برای این ژانر سریال انیمه‌ای با رده‌بندی انتخاب‌شده پیدا نشد.",
             reply_markup=anime_genres_keyboard(),
         )
@@ -2638,13 +2687,13 @@ async def on_view_tv_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         show = await asyncio.to_thread(tmdb.get_tv_details, tv_id)
     except TMDbError as exc:
         log.error("Failed to fetch TV details for id=%s: %s", tv_id, exc)
-        await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
+        await _replace_callback_text(query, context, "⚠️ سرویس موقتاً در دسترس نیست.")
         return
     db: Database = context.bot_data["db"]
     if db.get_user_settings(query.from_user.id)["family_mode"] and not _has_family_tv_rating(
         show.get("content_ratings", {}).get("results", [])
     ):
-        await query.message.reply_text(
+        await _replace_callback_text(query, context, 
             "🔞 این سریال رده‌بندی تأییدشده مناسب خانواده ندارد یا رده سنی آن مشخص نیست."
         )
         return
@@ -2662,7 +2711,7 @@ async def on_person_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         person = await asyncio.to_thread(tmdb.get_person_details, person_id)
     except TMDbError as exc:
         log.error("Failed to fetch person details for id=%s: %s", person_id, exc)
-        await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
+        await _replace_callback_text(query, context, "⚠️ سرویس موقتاً در دسترس نیست.")
         return
 
     await _send_person(query, context, person)
@@ -2688,15 +2737,15 @@ async def on_seasons_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         show = await asyncio.to_thread(tmdb.get_tv_details, tv_id)
     except TMDbError as exc:
         log.error("Failed to fetch TV seasons for id=%s: %s", tv_id, exc)
-        await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
+        await _replace_callback_text(query, context, "⚠️ سرویس موقتاً در دسترس نیست.")
         return
 
     seasons = show.get("seasons", [])
     if not seasons:
-        await query.message.reply_text("😕 فصلی پیدا نشد.")
+        await _replace_callback_text(query, context, "😕 فصلی پیدا نشد.")
         return
 
-    await query.message.reply_text(
+    await _replace_callback_text(query, context, 
         "📂 <b>فصل‌ها:</b>",
         parse_mode=ParseMode.HTML,
         reply_markup=seasons_keyboard(tv_id, seasons),
@@ -2716,7 +2765,7 @@ async def on_season_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         season = await asyncio.to_thread(tmdb.get_tv_season, tv_id, season_num)
     except TMDbError as exc:
         log.error("Failed to fetch season %s for tv=%s: %s", season_num, tv_id, exc)
-        await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
+        await _replace_callback_text(query, context, "⚠️ سرویس موقتاً در دسترس نیست.")
         return
 
     caption = format_season_caption(season, show.get("name", "TV Show"))
@@ -2725,8 +2774,9 @@ async def on_season_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     chat = query.effective_chat
     target_chat_id = chat.id if chat else query.message.chat_id
 
+    await _delete_callback_source(query)
     if image:
-        await context.bot.send_photo(
+        sent = await context.bot.send_photo(
             chat_id=target_chat_id,
             photo=image,
             caption=caption,
@@ -2734,12 +2784,13 @@ async def on_season_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             reply_markup=back_to_menu_keyboard(),
         )
     else:
-        await context.bot.send_message(
+        sent = await context.bot.send_message(
             chat_id=target_chat_id,
             text=caption,
             parse_mode=ParseMode.HTML,
             reply_markup=back_to_menu_keyboard(),
         )
+    await _remember_screen(context, sent)
 
 
 async def on_noop_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2760,7 +2811,7 @@ async def on_settings_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE)
         db.update_user_settings(telegram_id, daily_recommendation=new_val)
         settings = db.get_user_settings(telegram_id)
         await query.answer("تنظیمات ذخیره شد ✅", show_alert=False)
-        await query.message.reply_text(
+        await _replace_callback_text(query, context, 
             "⚙️ <b>تنظیمات ذخیره شد.</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"], settings["family_mode"]),
@@ -2771,7 +2822,7 @@ async def on_settings_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE)
         db.update_user_settings(telegram_id, adult_filter=new_val)
         settings = db.get_user_settings(telegram_id)
         await query.answer("تنظیمات ذخیره شد ✅", show_alert=False)
-        await query.message.reply_text(
+        await _replace_callback_text(query, context, 
             "⚙️ <b>تنظیمات ذخیره شد.</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"], settings["family_mode"]),
@@ -2786,7 +2837,7 @@ async def on_settings_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE)
             if new_val else "حالت خانوادگی خاموش شد؛ فیلتر سخت‌گیرانه رده سنی برداشته شد."
         )
         await query.answer("تنظیمات ذخیره شد ✅", show_alert=False)
-        await query.message.reply_text(
+        await _replace_callback_text(query, context, 
             message,
             reply_markup=settings_keyboard(
                 settings["language"], settings["daily_recommendation"],
@@ -2796,7 +2847,7 @@ async def on_settings_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE)
     elif action == "history":
         db.clear_search_history(telegram_id)
         await query.answer("تاریخچه پاک شد 🗑", show_alert=False)
-        await query.message.reply_text("📜 تاریخچه جستجو پاک شد.", reply_markup=back_to_menu_keyboard())
+        await _replace_callback_text(query, context, "📜 تاریخچه جستجو پاک شد.", reply_markup=back_to_menu_keyboard())
 
 
 # --- Text search handler ---
@@ -2860,11 +2911,13 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 reply_markup=back_to_menu_keyboard(),
             )
             return
-        await update.message.reply_text(
+        await _delete_previous_screen(context, update.effective_chat.id)
+        sent = await update.message.reply_text(
             "🔍 <b>Search Results:</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=person_results_keyboard(people),
         )
+        await _remember_screen(context, sent)
         return
 
     # Regular movie search
@@ -2884,25 +2937,26 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if user_settings["family_mode"]:
         results = await asyncio.to_thread(tmdb.filter_family_movies, results)
 
+    await _delete_previous_screen(context, update.effective_chat.id)
     if not results:
-        await update.message.reply_text(
+        sent = await update.message.reply_text(
             f"😕 No results found for \"{query_text}\". Try a different title.",
             reply_markup=back_to_menu_keyboard(),
         )
-        return
-
-    # Store search state for pagination (query stays server-side, never in
+        await _remember_screen(context, sent)
+        return for pagination (query stays server-side, never in
     # callback_data — see the note in search_results_keyboard).
     context.user_data["last_search_query"] = query_text
 
     if len(results) == 1:
         await _send_movie(update, context, results[0], telegram_id)
     else:
-        await update.message.reply_text(
+        sent = await update.message.reply_text(
             f"🔍 <b>Results for \"{_e(query_text)}\":</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=search_results_keyboard(results[:6], prefix="view", page=1, total_pages=min(total_pages, 10)),
         )
+        await _remember_screen(context, sent)
 
 
 async def on_search_page_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2914,7 +2968,7 @@ async def on_search_page_button(update: Update, context: ContextTypes.DEFAULT_TY
     db: Database = context.bot_data["db"]
 
     if not query_text:
-        await query.message.reply_text(
+        await _replace_callback_text(query, context, 
             "⚠️ این جستجو منقضی شده، دوباره یک اسم فیلم بفرست.",
             reply_markup=back_to_menu_keyboard(),
         )
@@ -2927,7 +2981,7 @@ async def on_search_page_button(update: Update, context: ContextTypes.DEFAULT_TY
         data = await asyncio.to_thread(tmdb.search_movies, query_text, page=page, include_adult=allow_adult)
     except TMDbError as exc:
         log.error("TMDb search page failed: %s", exc)
-        await query.message.reply_text("⚠️ Search is temporarily unavailable.")
+        await _replace_callback_text(query, context, "⚠️ Search is temporarily unavailable.")
         return
 
     results = data.get("results", [])
@@ -2936,10 +2990,10 @@ async def on_search_page_button(update: Update, context: ContextTypes.DEFAULT_TY
         results = await asyncio.to_thread(tmdb.filter_family_movies, results)
 
     if not results:
-        await query.message.reply_text("😕 No more results.")
+        await _replace_callback_text(query, context, "😕 No more results.")
         return
 
-    await query.message.reply_text(
+    await _replace_callback_text(query, context, 
         f"🔍 <b>Results for \"{_e(query_text)}\" (page {page}):</b>",
         parse_mode=ParseMode.HTML,
         reply_markup=search_results_keyboard(results[:6], prefix="view", page=page, total_pages=min(total_pages, 10)),
