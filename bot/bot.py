@@ -596,10 +596,10 @@ class TMDbClient:
 
     def get_random_movie(self, family_mode: bool = False) -> Optional[dict[str, Any]]:
         if family_mode:
-            return self._discover_random(
-                certification_country="US", certification_lte="PG",
-                include_adult="false", vote_count_gte="20",
-            )
+            return self._discover_random(**{
+                "certification_country": "US", "certification.lte": "PG",
+                "include_adult": "false", "vote_count.gte": "20",
+            })
         page = random.randint(1, 20)
         results = self._get("/movie/popular", params={"page": page}).get("results", [])
         return random.choice(results) if results else None
@@ -708,18 +708,10 @@ class TMDbClient:
         return self._get("/tv/on_the_air").get("results", [])
 
     def get_random_tv(self, family_mode: bool = False) -> Optional[dict[str, Any]]:
+        page = random.randint(1, 20)
+        results = self._get("/tv/popular", params={"page": page}).get("results", [])
         if family_mode:
-            results = self._get(
-                "/discover/tv",
-                params={
-                    "certification_country": "US", "certification.lte": "TV-PG",
-                    "sort_by": "popularity.desc", "vote_count.gte": 20,
-                    "page": random.randint(1, 5),
-                },
-            ).get("results", [])
-        else:
-            page = random.randint(1, 20)
-            results = self._get("/tv/popular", params={"page": page}).get("results", [])
+            results = self.filter_family_tv(results)
         return random.choice(results) if results else None
 
     def get_tv_details(self, tv_id: int) -> dict[str, Any]:
@@ -755,9 +747,9 @@ class TMDbClient:
             "sort_by": "popularity.desc", "vote_count.gte": 10,
             "page": random.randint(1, 10),
         }
-        if family_mode:
-            params.update({"certification_country": "US", "certification.lte": "TV-PG"})
         results = self._get("/discover/tv", params=params).get("results", [])
+        if family_mode:
+            results = self.filter_family_tv(results)
         return random.choice(results) if results else None
 
     def discover_movies(self, **params: Any) -> dict[str, Any]:
@@ -2448,11 +2440,13 @@ async def on_collection_button(update: Update, context: ContextTypes.DEFAULT_TYP
     tmdb: TMDbClient = context.bot_data["tmdb"]
     telegram_id = query.from_user.id
 
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(telegram_id)["family_mode"])
     try:
         if kind == "company":
-            movie = await asyncio.to_thread(tmdb.get_random_by_company, collection_id)
+            movie = await asyncio.to_thread(tmdb.get_random_by_company, collection_id, family_mode)
         else:
-            movie = await asyncio.to_thread(tmdb.get_random_by_crew, collection_id)
+            movie = await asyncio.to_thread(tmdb.get_random_by_crew, collection_id, family_mode)
     except TMDbError as exc:
         log.error("TMDb collection discover failed for %s=%s: %s", kind, collection_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
