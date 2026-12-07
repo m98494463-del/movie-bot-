@@ -714,6 +714,22 @@ class TMDbClient:
             results = self.filter_family_tv(results)
         return random.choice(results) if results else None
 
+    def get_random_tv_by_genre(
+        self, genre_id: str, family_mode: bool = False
+    ) -> Optional[dict[str, Any]]:
+        results = self._get(
+            "/discover/tv",
+            params={
+                "with_genres": genre_id,
+                "sort_by": "popularity.desc",
+                "vote_count.gte": 20,
+                "page": random.randint(1, 10),
+            },
+        ).get("results", [])
+        if family_mode:
+            results = self.filter_family_tv(results)
+        return random.choice(results) if results else None
+
     def get_tv_details(self, tv_id: int) -> dict[str, Any]:
         details = self._get(
             f"/tv/{tv_id}",
@@ -1176,6 +1192,29 @@ ANIME_GENRES: list[tuple[str, str]] = [
     ("16,9648", "🧩 معمایی"),
     ("16,10751", "👨‍👩‍👧‍👦 خانوادگی"),
     ("16,80", "🕵️ جنایی"),
+    ("16,10762", "🧒 کودک"),
+    ("16,99", "📚 مستند"),
+    ("16,10768", "⚔️ سیاسی و جنگی"),
+    ("16,10766", "💞 ملودرام"),
+]
+
+TV_GENRES: list[tuple[str, str]] = [
+    ("10759", "⚔️ اکشن و ماجراجویی"),
+    ("16", "🎨 انیمیشن"),
+    ("35", "😂 کمدی"),
+    ("80", "🕵️ جنایی"),
+    ("99", "🎞 مستند"),
+    ("18", "🎭 درام"),
+    ("10751", "👨‍👩‍👧‍👦 خانوادگی"),
+    ("10762", "🧒 کودک"),
+    ("9648", "🧩 معمایی"),
+    ("10763", "📰 اخبار"),
+    ("10764", "🎥 واقع‌نما"),
+    ("10765", "🚀 علمی‌تخیلی و فانتزی"),
+    ("10766", "💞 ملودرام"),
+    ("10767", "🎤 گفتگو"),
+    ("10768", "🏛 سیاسی و جنگی"),
+    ("37", "🤠 وسترن"),
 ]
 
 COLLECTIONS: list[tuple[str, str, str]] = [
@@ -1214,7 +1253,7 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("🎭 ژانرها", callback_data="menu:genres"),
         ],
         [
-            InlineKeyboardButton("📺 سریال", callback_data="menu:tv"),
+            InlineKeyboardButton("📺 سریال و ژانرها", callback_data="menu:tv"),
             InlineKeyboardButton("🎌 انیمه", callback_data="menu:anime"),
         ],
         [
@@ -1300,6 +1339,20 @@ def anime_genres_keyboard() -> InlineKeyboardMarkup:
             for genre_id, label in ANIME_GENRES[i:i + 2]
         ])
     rows.append([InlineKeyboardButton("⬅️ منوی اصلی", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def series_genres_keyboard() -> InlineKeyboardMarkup:
+    rows = []
+    for i in range(0, len(TV_GENRES), 2):
+        rows.append([
+            InlineKeyboardButton(label, callback_data=f"tvgenre:{genre_id}")
+            for genre_id, label in TV_GENRES[i:i + 2]
+        ])
+    rows.append([
+        InlineKeyboardButton("🎲 سریال تصادفی", callback_data="menu:tv_random"),
+        InlineKeyboardButton("🏠 خانه", callback_data="menu:home"),
+    ])
     return InlineKeyboardMarkup(rows)
 
 
@@ -1888,12 +1941,20 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _send_movie(query, context, movie, telegram_id)
 
         elif action == "tv":
+            await query.message.reply_text(
+                "📺 <b>دنیای سریال‌ها</b>\nژانر مورد علاقه‌ات را انتخاب کن:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=series_genres_keyboard(),
+            )
+
+        elif action == "tv_random":
             show = await asyncio.to_thread(tmdb.get_random_tv, family_mode)
             if show is None:
-                await query.message.reply_text("😕 سریالی پیدا نشد، دوباره امتحان کن.")
+                await query.message.reply_text("😕 سریالی با این رده‌بندی پیدا نشد؛ ژانر دیگری را امتحان کن.")
                 return
             await _send_tv_or_anime(
-                query, context, show, "tv", refresh_action="tv", refresh_label="🔄 سریال دیگر"
+                query, context, show, "tv",
+                refresh_action="menu:tv_random", refresh_label="🔄 سریال دیگر",
             )
 
         elif action == "anime":
@@ -2485,6 +2546,32 @@ async def on_view_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await _send_movie(query, context, movie, telegram_id)
 
 
+async def on_tv_genre_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    genre_id = query.data.split(":", 1)[1]
+    tmdb: TMDbClient = context.bot_data["tmdb"]
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(query.from_user.id)["family_mode"])
+    try:
+        show = await asyncio.to_thread(tmdb.get_random_tv_by_genre, genre_id, family_mode)
+    except TMDbError as exc:
+        log.error("TV genre discovery failed for genre=%s: %s", genre_id, exc)
+        await query.message.reply_text("⚠️ دریافت سریال‌ها موقتاً با خطا روبه‌رو شد.")
+        return
+    if show is None:
+        await query.message.reply_text(
+            "برای این ژانر سریالی با رده‌بندی انتخاب‌شده پیدا نشد.",
+            reply_markup=series_genres_keyboard(),
+        )
+        return
+    await _send_tv_or_anime(
+        query, context, show, "tv",
+        refresh_action=f"tvgenre:{genre_id}",
+        refresh_label="🔄 سریال بعدی از همین ژانر",
+    )
+
+
 async def on_anime_genre_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
@@ -2544,7 +2631,7 @@ async def on_view_tv_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
         return
 
-    await _send_tv_or_anime(query, context, show, "tv", refresh_action="menu:tv", refresh_label="🔄 سریال دیگر")
+    await _send_tv_or_anime(query, context, show, "tv", refresh_action="menu:tv_random", refresh_label="🔄 سریال دیگر")
 
 
 async def on_person_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3027,6 +3114,7 @@ def build_application(config: Config) -> Application:
     application.add_handler(CallbackQueryHandler(on_reviews_button, pattern=r"^reviews:"))
     application.add_handler(CallbackQueryHandler(on_genre_button, pattern=r"^genre:"))
     application.add_handler(CallbackQueryHandler(on_anime_genre_button, pattern=r"^animegenre:"))
+    application.add_handler(CallbackQueryHandler(on_tv_genre_button, pattern=r"^tvgenre:"))
     application.add_handler(CallbackQueryHandler(on_quiz_answer, pattern=r"^quiz:"))
     application.add_handler(CallbackQueryHandler(on_mood_button, pattern=r"^mood:"))
     application.add_handler(CallbackQueryHandler(on_collection_button, pattern=r"^collection:"))
