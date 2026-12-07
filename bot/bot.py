@@ -78,7 +78,7 @@ LOGS_DIR.mkdir(exist_ok=True)
 DB_PATH = DATA_DIR / "movie_bot.db"
 LOG_PATH = LOGS_DIR / "bot.log"
 
-__version__ = "4.1.0"
+__version__ = "4.3.0"
 
 BOT_USERNAME = ""
 
@@ -255,6 +255,7 @@ class Database:
                     language             TEXT DEFAULT 'fa',
                     daily_recommendation INTEGER DEFAULT 0,
                     adult_filter         INTEGER DEFAULT 1,
+                    family_mode          INTEGER DEFAULT 0,
                     FOREIGN KEY (telegram_id) REFERENCES users(telegram_id)
                 )
                 """
@@ -262,12 +263,14 @@ class Database:
             # user_settings already exists on the live deployment without
             # this column — CREATE TABLE IF NOT EXISTS above won't add it
             # to an existing table, so migrate it in explicitly.
-            try:
-                conn.execute(
-                    "ALTER TABLE user_settings ADD COLUMN adult_filter INTEGER DEFAULT 1"
-                )
-            except sqlite3.OperationalError:
-                pass  # column already exists
+            for migration in (
+                "ALTER TABLE user_settings ADD COLUMN adult_filter INTEGER DEFAULT 1",
+                "ALTER TABLE user_settings ADD COLUMN family_mode INTEGER DEFAULT 0",
+            ):
+                try:
+                    conn.execute(migration)
+                except sqlite3.OperationalError:
+                    pass  # column already exists
 
     def upsert_user(self, telegram_id: int, username: Optional[str]) -> None:
         with self._connect() as conn:
@@ -450,13 +453,13 @@ class Database:
                 (telegram_id,),
             )
             row = conn.execute(
-                "SELECT language, daily_recommendation, adult_filter FROM user_settings WHERE telegram_id = ?",
+                "SELECT language, daily_recommendation, adult_filter, family_mode FROM user_settings WHERE telegram_id = ?",
                 (telegram_id,),
             ).fetchone()
             return row
 
     def update_user_settings(self, telegram_id: int, **kwargs) -> None:
-        allowed = {"language", "daily_recommendation", "adult_filter"}
+        allowed = {"language", "daily_recommendation", "adult_filter", "family_mode"}
         updates = {k: v for k, v in kwargs.items() if k in allowed}
         if not updates:
             return
@@ -591,39 +594,40 @@ class TMDbClient:
     def get_popular(self, page: int = 1) -> list[dict[str, Any]]:
         return self._get("/movie/popular", params={"page": page}).get("results", [])
 
-    def get_random_movie(self) -> Optional[dict[str, Any]]:
+    def get_random_movie(self, family_mode: bool = False) -> Optional[dict[str, Any]]:
+        if family_mode:
+            return self._discover_random(
+                certification_country="US", certification_lte="PG",
+                include_adult="false", vote_count_gte="20",
+            )
         page = random.randint(1, 20)
         results = self._get("/movie/popular", params={"page": page}).get("results", [])
         return random.choice(results) if results else None
 
-    def get_random_by_mood(self, genre_ids: str, min_rating: float = 6.5) -> Optional[dict[str, Any]]:
+    def get_random_by_mood(
+        self, genre_ids: str, min_rating: float = 6.5, family_mode: bool = False
+    ) -> Optional[dict[str, Any]]:
         """Pick a well-rated movie matching a curated mood/genre combination."""
-        page = random.randint(1, 5)
-        results = self._get(
-            "/discover/movie",
-            params={
-                "with_genres": genre_ids,
-                "vote_average.gte": min_rating,
-                "vote_count.gte": 150,
-                "sort_by": "popularity.desc",
-                "page": page,
-            },
-        ).get("results", [])
+        params = {
+            "with_genres": genre_ids, "vote_average.gte": min_rating,
+            "vote_count.gte": 150, "sort_by": "popularity.desc",
+            "page": random.randint(1, 5),
+        }
+        if family_mode:
+            params.update(certification_country="US", certification.lte="PG", include_adult="false")
+        results = self._get("/discover/movie", params=params).get("results", [])
         return random.choice(results) if results else None
 
-    def get_hidden_gem(self) -> Optional[dict[str, Any]]:
+    def get_hidden_gem(self, family_mode: bool = False) -> Optional[dict[str, Any]]:
         """Find a strong-rated, less-mainstream title using TMDb vote statistics."""
-        page = random.randint(1, 5)
-        results = self._get(
-            "/discover/movie",
-            params={
-                "vote_average.gte": 7.0,
-                "vote_count.gte": 80,
-                "vote_count.lte": 1500,
-                "sort_by": "vote_average.desc",
-                "page": page,
-            },
-        ).get("results", [])
+        params = {
+            "vote_average.gte": 7.0, "vote_count.gte": 80,
+            "vote_count.lte": 1500, "sort_by": "vote_average.desc",
+            "page": random.randint(1, 5),
+        }
+        if family_mode:
+            params.update(certification_country="US", certification.lte="PG", include_adult="false")
+        results = self._get("/discover/movie", params=params).get("results", [])
         return random.choice(results) if results else None
 
     def search_movies(self, query: str, page: int = 1, include_adult: bool = False) -> dict[str, Any]:
@@ -631,6 +635,40 @@ class TMDbClient:
             "/search/movie",
             params={"query": query, "page": page, "include_adult": str(include_adult).lower()},
         )
+
+    def filter_family_movies(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Keep only titles with an explicit G/PG (US), FSK 0/6 (DE), or U/PG (GB) rating."""
+        safe: list[dict[str, Any]] = []
+        for item in results[:30]:
+            movie_id = item.get("id")
+            if not movie_id:
+                continue
+            try:
+                details = self._get(
+                    f"/movie/{movie_id}", params={"append_to_response": "release_dates"}
+                )
+            except TMDbError:
+                continue
+            if _has_family_movie_rating(details.get("release_dates", {}).get("results", [])):
+                safe.append(item)
+        return safe
+
+    def filter_family_tv(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Keep TV titles with an explicit child/family rating; unknown ratings are excluded."""
+        safe: list[dict[str, Any]] = []
+        for item in results[:30]:
+            tv_id = item.get("id")
+            if not tv_id:
+                continue
+            try:
+                details = self._get(
+                    f"/tv/{tv_id}", params={"append_to_response": "content_ratings"}
+                )
+            except TMDbError:
+                continue
+            if _has_family_tv_rating(details.get("content_ratings", {}).get("results", [])):
+                safe.append(item)
+        return safe
 
     def get_movie_details(self, movie_id: int) -> dict[str, Any]:
         details = self._get(f"/movie/{movie_id}", params={"append_to_response": "videos,credits,keywords,release_dates,external_ids"})
@@ -669,13 +707,26 @@ class TMDbClient:
     def get_tv_on_the_air(self) -> list[dict[str, Any]]:
         return self._get("/tv/on_the_air").get("results", [])
 
-    def get_random_tv(self) -> Optional[dict[str, Any]]:
-        page = random.randint(1, 20)
-        results = self._get("/tv/popular", params={"page": page}).get("results", [])
+    def get_random_tv(self, family_mode: bool = False) -> Optional[dict[str, Any]]:
+        if family_mode:
+            results = self._get(
+                "/discover/tv",
+                params={
+                    "certification_country": "US", "certification.lte": "TV-PG",
+                    "sort_by": "popularity.desc", "vote_count.gte": 20,
+                    "page": random.randint(1, 5),
+                },
+            ).get("results", [])
+        else:
+            page = random.randint(1, 20)
+            results = self._get("/tv/popular", params={"page": page}).get("results", [])
         return random.choice(results) if results else None
 
     def get_tv_details(self, tv_id: int) -> dict[str, Any]:
-        details = self._get(f"/tv/{tv_id}", params={"append_to_response": "videos,credits,external_ids"})
+        details = self._get(
+            f"/tv/{tv_id}",
+            params={"append_to_response": "videos,credits,external_ids,content_ratings"},
+        )
         return self._with_overview_fallback(f"/tv/{tv_id}", details)
 
     def get_tv_season(self, tv_id: int, season_num: int) -> dict[str, Any]:
@@ -695,17 +746,18 @@ class TMDbClient:
         return self._get("/person/popular", params={"page": page}).get("results", [])
 
     # --- Discover ---
-    def get_random_anime(self) -> Optional[dict[str, Any]]:
-        page = random.randint(1, 10)
-        results = self._get(
-            "/discover/movie",
-            params={
-                "with_genres": "16",
-                "with_origin_country": "JP",
-                "sort_by": "popularity.desc",
-                "page": page,
-            },
-        ).get("results", [])
+    def get_random_anime(
+        self, genre_ids: str = "16", family_mode: bool = False
+    ) -> Optional[dict[str, Any]]:
+        """Discover Japanese animated TV series, not just anime feature films."""
+        params = {
+            "with_genres": genre_ids, "with_original_language": "ja",
+            "sort_by": "popularity.desc", "vote_count.gte": 10,
+            "page": random.randint(1, 10),
+        }
+        if family_mode:
+            params.update({"certification_country": "US", "certification.lte": "TV-PG"})
+        results = self._get("/discover/tv", params=params).get("results", [])
         return random.choice(results) if results else None
 
     def discover_movies(self, **params: Any) -> dict[str, Any]:
@@ -719,8 +771,11 @@ class TMDbClient:
         results = self._get("/discover/movie", params=params).get("results", [])
         return random.choice(results) if results else None
 
-    def get_random_by_genre(self, genre_id: str) -> Optional[dict[str, Any]]:
-        return self._discover_random(with_genres=genre_id)
+    def get_random_by_genre(self, genre_id: str, family_mode: bool = False) -> Optional[dict[str, Any]]:
+        params: dict[str, Any] = {"with_genres": genre_id}
+        if family_mode:
+            params.update(certification_country="US", certification.lte="PG", include_adult="false")
+        return self._discover_random(**params)
 
     def get_random_by_company(self, company_id: str) -> Optional[dict[str, Any]]:
         return self._discover_random(with_companies=company_id)
@@ -780,15 +835,75 @@ def _format_providers(providers: dict[str, Any], region: str = "US") -> str:
     return "\n".join(lines) + "\n" if lines else ""
 
 
+def _family_certification(release_dates: list[dict]) -> Optional[str]:
+    """Return a known safe movie classification; unknown ratings are not family-safe."""
+    by_region = {item.get("iso_3166_1"): item.get("release_dates", []) for item in release_dates}
+    for region in ("US", "DE", "GB"):
+        for release in by_region.get(region, []):
+            value = (release.get("certification") or "").strip().upper()
+            if region == "US" and value in {"G", "PG"}:
+                return value
+            if region == "DE" and value in {"0", "6"}:
+                return f"FSK {value}"
+            if region == "GB" and value in {"U", "PG"}:
+                return value
+    return None
+
+
+def _has_family_movie_rating(release_dates: list[dict]) -> bool:
+    return _family_certification(release_dates) is not None
+
+
+def _has_family_tv_rating(results: list[dict]) -> bool:
+    by_region = {item.get("iso_3166_1"): item.get("rating", "") for item in results}
+    for region in ("US", "DE", "GB"):
+        value = str(by_region.get(region, "")).strip().upper()
+        if region == "US" and value in {"TV-Y", "TV-Y7", "TV-G", "TV-PG"}:
+            return True
+        if region == "DE" and value in {"0", "6"}:
+            return True
+        if region == "GB" and value in {"U", "PG"}:
+            return True
+    return False
+
+
+def _format_tv_certification(results: list[dict]) -> str:
+    ratings = {item.get("iso_3166_1"): item.get("rating", "") for item in results}
+    for region in ("US", "DE", "GB"):
+        value = str(ratings.get(region, "")).strip().upper()
+        if not value:
+            continue
+        if region == "DE":
+            label = {"0": "همه سنین (FSK 0)", "6": "۶+ (FSK 6)", "12": "۱۲+ (FSK 12)",
+                     "16": "۱۶+ (FSK 16)", "18": "۱۸+ (FSK 18)"}.get(value, f"رده‌بندی {value}")
+        else:
+            label = {"TV-Y": "مناسب خردسالان", "TV-Y7": "۷+",
+                     "TV-G": "همه سنین", "TV-PG": "با راهنمایی والدین",
+                     "TV-14": "۱۴+", "TV-MA": "۱۸+"}.get(value, f"رده‌بندی {value}")
+        return f"👨‍👩‍👧‍👦 <b>رده سنی سریال:</b> {_e(label)}\\n"
+    return "ℹ️ <b>رده سنی سریال:</b> نامشخص\\n"
+
+
 def _format_certification(release_dates: list[dict], region: str = "US") -> str:
-    for rd in release_dates:
-        if rd.get("iso_3166_1") == region:
-            certs = rd.get("release_dates", [])
-            for c in certs:
-                cert = c.get("certification", "")
-                if cert:
-                    return f"🔞 <b>Rated:</b> {_e(cert)}\n"
-    return ""
+    regions = [region] + [r for r in ("DE", "GB", "US") if r != region]
+    ratings = {rd.get("iso_3166_1"): rd.get("release_dates", []) for rd in release_dates}
+    for code in regions:
+        for entry in ratings.get(code, []):
+            cert = (entry.get("certification") or "").strip().upper()
+            if not cert:
+                continue
+            if code == "DE":
+                label = {"0": "همه سنین (FSK 0)", "6": "۶+ (FSK 6)",
+                         "12": "۱۲+ (FSK 12)", "16": "۱۶+ (FSK 16)",
+                         "18": "۱۸+ (FSK 18)"}.get(cert, f"رده‌بندی {cert}")
+            else:
+                label = {"G": "همه سنین", "PG": "با راهنمایی والدین",
+                         "PG-13": "۱۳+", "R": "۱۷+", "NC-17": "۱۸+",
+                         "U": "همه سنین", "12": "۱۲+", "15": "۱۵+", "18": "۱۸+"}.get(
+                             cert, f"رده‌بندی {cert}"
+                         )
+            return f"🔞 <b>رده سنی پیشنهادی:</b> {_e(label)}\\n"
+    return "ℹ️ <b>رده سنی:</b> نامشخص\\n"
 
 
 def _format_keywords(keywords: list[dict]) -> str:
@@ -815,10 +930,10 @@ def format_movie_caption(
     user_rating: Optional[int] = None,
     providers: Optional[dict[str, Any]] = None,
 ) -> str:
-    if media_type == "tv":
+    if media_type in ("tv", "anime_tv"):
         title = _e(item.get("name") or item.get("original_name") or "بدون عنوان")
         date_value = item.get("first_air_date") or "----"
-        icon = "📺"
+        icon = "🎌" if media_type == "anime_tv" else "📺"
     elif media_type == "anime":
         title = _e(item.get("title") or item.get("original_title") or "بدون عنوان")
         date_value = item.get("release_date") or "----"
@@ -845,7 +960,7 @@ def format_movie_caption(
         genre_line = f"🎭 <b>ژانر:</b> {names}\n"
 
     runtime_line = ""
-    if media_type == "tv":
+    if media_type in ("tv", "anime_tv"):
         episode_runtimes = item.get("episode_run_time") or []
         if episode_runtimes:
             runtime_line = f"⏱ <b>مدت هر قسمت:</b> {episode_runtimes[0]} دقیقه\n"
@@ -893,8 +1008,11 @@ def format_movie_caption(
     keywords = item.get("keywords", {}).get("keywords", [])
     keywords_line = _format_keywords(keywords)
 
-    release_dates = item.get("release_dates", {}).get("results", [])
-    cert_line = _format_certification(release_dates)
+    if media_type in ("tv", "anime_tv"):
+        cert_line = _format_tv_certification(item.get("content_ratings", {}).get("results", []))
+    else:
+        release_dates = item.get("release_dates", {}).get("results", [])
+        cert_line = _format_certification(release_dates)
 
     # External links
     external_ids = item.get("external_ids", {})
@@ -965,14 +1083,40 @@ def format_person_caption(person: dict[str, Any]) -> str:
     )
 
 
+def translate_review_to_persian(text: str) -> Optional[str]:
+    """Translate a TMDb review to Persian; fall back cleanly if translation is unavailable."""
+    if not text or not text.strip():
+        return None
+    if any("\\u0600" <= char <= "\\u06FF" for char in text):
+        return text
+    try:
+        response = requests.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": "auto", "tl": "fa", "dt": "t", "q": text[:4500]},
+            timeout=8,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        translated = "".join(
+            part[0] for part in (payload[0] or []) if isinstance(part, list) and part and part[0]
+        )
+        return translated.strip() or None
+    except (requests.RequestException, ValueError, TypeError, IndexError) as exc:
+        log.warning("Review translation unavailable: %s", exc)
+        return None
+
+
 def format_review(review: dict[str, Any]) -> str:
-    author = _e(review.get("author", "Anonymous"))
+    author = _e(review.get("author", "کاربر ناشناس"))
     rating = review.get("author_details", {}).get("rating")
-    content = _e(review.get("content", ""))
+    translated = review.get("translated_content") or ""
+    raw = translated or review.get("content", "")
+    content = _e(raw)
     if len(content) > 800:
         content = content[:797] + "..."
     rating_str = f"⭐ {rating}/10" if rating else ""
-    return f"📝 <b>نقد {author}</b> {rating_str}\n\n{content}"
+    note = "🇮🇷 ترجمه فارسی" if translated else "🌐 متن اصلی (ترجمه خودکار در دسترس نبود یا متن فارسی بود)"
+    return f"📝 <b>نقد {author}</b> {rating_str}\\n<i>{note}</i>\\n\\n{content}"
 
 
 def format_season_caption(season: dict[str, Any], tv_title: str) -> str:
