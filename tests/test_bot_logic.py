@@ -175,5 +175,28 @@ class FamilyAndDiscoveryTests(unittest.TestCase):
         self.assertIn("۶+", tv_label)
 
 
+
+    def test_series_genre_menu_is_broad_and_random_series_option_exists(self):
+        keyboard = movie_bot.series_genres_keyboard()
+        callbacks = [button.callback_data for row in keyboard.inline_keyboard for button in row]
+        self.assertIn("tvgenre:10759", callbacks)
+        self.assertIn("tvgenre:10751", callbacks)
+        self.assertIn("menu:tv_random", callbacks)
+        self.assertGreaterEqual(len(movie_bot.TV_GENRES), 14)
+
+    def test_tv_genre_discovery_filters_for_family_rating_when_requested(self):
+        client = movie_bot.TMDbClient("test-key")
+        captured = {}
+        def fake_get(path, params=None, use_cache=True):
+            captured["path"] = path
+            captured["params"] = params
+            return {"results": [{"id": 77, "name": "Family show"}]}
+        client._get = fake_get
+        client.filter_family_tv = lambda results: results
+        result = client.get_random_tv_by_genre("10751", family_mode=True)
+        self.assertEqual("Family show", result["name"])
+        self.assertEqual("/discover/tv", captured["path"])
+        self.assertEqual("10751", captured["params"]["with_genres"])
+
 if __name__ == "__main__":
     unittest.main()
