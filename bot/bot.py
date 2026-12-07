@@ -1596,6 +1596,9 @@ async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYP
     if action is None:
         return
 
+    # Leave any pending person-search mode when the user changes navigation.
+    context.user_data.pop("awaiting_person_search", None)
+
     telegram_id = update.effective_user.id
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
