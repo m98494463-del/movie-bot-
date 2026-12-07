@@ -597,7 +597,7 @@ class TMDbClient:
     def get_random_movie(self, family_mode: bool = False) -> Optional[dict[str, Any]]:
         if family_mode:
             return self._discover_random(**{
-                "certification_country": "US", "certification.lte": "PG",
+                "certification_country": "DE", "certification.lte": "6",
                 "include_adult": "false", "vote_count.gte": "20",
             })
         page = random.randint(1, 20)
@@ -614,7 +614,7 @@ class TMDbClient:
             "page": random.randint(1, 5),
         }
         if family_mode:
-            params.update({"certification_country": "US", "certification.lte": "PG", "include_adult": "false"})
+            params.update({"certification_country": "DE", "certification.lte": "6", "include_adult": "false"})
         results = self._get("/discover/movie", params=params).get("results", [])
         return random.choice(results) if results else None
 
@@ -626,7 +626,7 @@ class TMDbClient:
             "page": random.randint(1, 5),
         }
         if family_mode:
-            params.update({"certification_country": "US", "certification.lte": "PG", "include_adult": "false"})
+            params.update({"certification_country": "DE", "certification.lte": "6", "include_adult": "false"})
         results = self._get("/discover/movie", params=params).get("results", [])
         return random.choice(results) if results else None
 
@@ -766,19 +766,19 @@ class TMDbClient:
     def get_random_by_genre(self, genre_id: str, family_mode: bool = False) -> Optional[dict[str, Any]]:
         params: dict[str, Any] = {"with_genres": genre_id}
         if family_mode:
-            params.update({"certification_country": "US", "certification.lte": "PG", "include_adult": "false"})
+            params.update({"certification_country": "DE", "certification.lte": "6", "include_adult": "false"})
         return self._discover_random(**params)
 
     def get_random_by_company(self, company_id: str, family_mode: bool = False) -> Optional[dict[str, Any]]:
         params: dict[str, Any] = {"with_companies": company_id}
         if family_mode:
-            params.update({"certification_country": "US", "certification.lte": "PG", "include_adult": "false"})
+            params.update({"certification_country": "DE", "certification.lte": "6", "include_adult": "false"})
         return self._discover_random(**params)
 
     def get_random_by_crew(self, person_id: str, family_mode: bool = False) -> Optional[dict[str, Any]]:
         params: dict[str, Any] = {"with_crew": person_id}
         if family_mode:
-            params.update({"certification_country": "US", "certification.lte": "PG", "include_adult": "false"})
+            params.update({"certification_country": "DE", "certification.lte": "6", "include_adult": "false"})
         return self._discover_random(**params)
 
     def get_random_by_year(self, year: str) -> Optional[dict[str, Any]]:
@@ -867,7 +867,7 @@ def _has_family_tv_rating(results: list[dict]) -> bool:
 
 def _format_tv_certification(results: list[dict]) -> str:
     ratings = {item.get("iso_3166_1"): item.get("rating", "") for item in results}
-    for region in ("US", "DE", "GB"):
+    for region in ("DE", "US", "GB"):
         value = str(ratings.get(region, "")).strip().upper()
         if not value:
             continue
@@ -882,8 +882,8 @@ def _format_tv_certification(results: list[dict]) -> str:
     return "ℹ️ <b>رده سنی سریال:</b> نامشخص\n"
 
 
-def _format_certification(release_dates: list[dict], region: str = "US") -> str:
-    regions = [region] + [r for r in ("DE", "GB", "US") if r != region]
+def _format_certification(release_dates: list[dict], region: str = "DE") -> str:
+    regions = [region] + [r for r in ("DE", "US", "GB") if r != region]
     ratings = {rd.get("iso_3166_1"): rd.get("release_dates", []) for rd in release_dates}
     for code in regions:
         for entry in ratings.get(code, []):
@@ -1933,9 +1933,10 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await query.message.reply_text("🎬 یک مجموعه انتخاب کن:", reply_markup=collections_keyboard())
 
         elif action == "trending":
-            movies = (await asyncio.to_thread(tmdb.get_trending, "movie", "week"))[:8]
+            movies = (await asyncio.to_thread(tmdb.get_trending, "movie", "week"))[:30]
             if family_mode:
                 movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
+            movies = movies[:8]
             if not movies:
                 await query.message.reply_text("برای این فیلتر فیلم ترندِ دارای رده‌بندی خانوادگی پیدا نشد.")
                 return
