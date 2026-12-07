@@ -1346,7 +1346,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         reply_markup=main_menu_keyboard(),
     )
     await update.message.reply_text(
-        "دسترسی سریع همیشه از نوار پایین صفحه در دسترسه 👇",
+        add_bot_footer("دسترسی سریع همیشه از نوار پایین صفحه در دسترسه 👇"),
+        parse_mode=ParseMode.HTML,
         reply_markup=navigation_keyboard(),
     )
 
@@ -1651,7 +1652,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         elif action == "mood":
             await query.message.reply_text(
-                "🌈 <b>الان چه وایبی داری؟</b>\nیکی رو انتخاب کن تا یه فیلم متناسب پیدا کنیم:",
+                add_bot_footer("🌈 <b>الان چه وایبی داری؟</b>\nیکی رو انتخاب کن تا یه فیلم متناسب پیدا کنیم:"),
                 parse_mode=ParseMode.HTML,
                 reply_markup=mood_keyboard(),
             )
@@ -1712,7 +1713,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await query.message.reply_text("😕 No trending movies found right now.")
                 return
             await query.message.reply_text(
-                "🔥 <b>Trending Movies this week:</b>",
+                add_bot_footer("🔥 <b>ترندهای این هفته</b>"),
                 parse_mode=ParseMode.HTML,
                 reply_markup=search_results_keyboard(movies, prefix="view"),
             )
@@ -1723,7 +1724,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await query.message.reply_text("😕 No top rated movies found right now.")
                 return
             await query.message.reply_text(
-                "⭐ <b>Top Rated:</b>",
+                add_bot_footer("⭐ <b>برترین فیلم‌ها</b>"),
                 parse_mode=ParseMode.HTML,
                 reply_markup=search_results_keyboard(movies, prefix="view"),
             )
@@ -1734,7 +1735,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await query.message.reply_text("😕 No now playing movies found.")
                 return
             await query.message.reply_text(
-                "🆕 <b>Now Playing in Theaters:</b>",
+                add_bot_footer("🆕 <b>اکران‌شده‌ها</b>"),
                 parse_mode=ParseMode.HTML,
                 reply_markup=search_results_keyboard(movies, prefix="view"),
             )
@@ -1745,7 +1746,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await query.message.reply_text("😕 No upcoming movies found.")
                 return
             await query.message.reply_text(
-                "📅 <b>Upcoming Movies:</b>",
+                add_bot_footer("📅 <b>فیلم‌های به‌زودی</b>"),
                 parse_mode=ParseMode.HTML,
                 reply_markup=search_results_keyboard(movies, prefix="view"),
             )
@@ -1890,8 +1891,6 @@ async def _render_paginated_list(
 async def _show_paginated_list(query, context: ContextTypes.DEFAULT_TYPE, telegram_id: int) -> None:
     await _render_paginated_list(query.message, context, telegram_id)
 
-
-# --- Favorite / Watchlist / Rating handlers ---
 
 # --- Favorite / Watchlist / Rating handlers ---
 
