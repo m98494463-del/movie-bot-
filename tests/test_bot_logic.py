@@ -137,6 +137,31 @@ class ScreenLifecycleTests(unittest.IsolatedAsyncioTestCase):
             query.edit_message_text.assert_awaited_once()
             query.message.reply_text.assert_not_awaited()
 
+class CommandScreenLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reply_replacing_screen_deletes_previous_and_remembers_new(self):
+        from unittest.mock import AsyncMock
+        sent_message = SimpleNamespace(message_id=16)
+        message = SimpleNamespace(chat_id=10, reply_text=AsyncMock(return_value=sent_message))
+        bot = SimpleNamespace(delete_message=AsyncMock())
+        context = SimpleNamespace(user_data={"active_screen_message_id":15},bot=bot)
+        result = await movie_bot._reply_replacing_screen(message,context,"New screen")
+        bot.delete_message.assert_awaited_once_with(chat_id=10,message_id=15)
+        message.reply_text.assert_awaited_once_with("New screen")
+        self.assertEqual(16,result.message_id)
+        self.assertEqual(16,context.user_data["active_screen_message_id"])
+
+    async def test_document_replacing_screen_deletes_previous_and_remembers_document(self):
+        from unittest.mock import AsyncMock
+        sent_document = SimpleNamespace(message_id=22)
+        message = SimpleNamespace(chat_id=10,reply_document=AsyncMock(return_value=sent_document))
+        bot = SimpleNamespace(delete_message=AsyncMock())
+        context = SimpleNamespace(user_data={"active_screen_message_id":21},bot=bot)
+        result = await movie_bot._document_replacing_screen(message,context,b"csv",filename="list.csv")
+        bot.delete_message.assert_awaited_once_with(chat_id=10,message_id=21)
+        message.reply_document.assert_awaited_once_with(document=b"csv",filename="list.csv")
+        self.assertEqual(22,result.message_id)
+        self.assertEqual(22,context.user_data["active_screen_message_id"])
+
 class FamilyAndDiscoveryTests(unittest.TestCase):
     def test_random_by_rating_uses_tmdb_parameter_name(self):
         client = movie_bot.TMDbClient("test-key")

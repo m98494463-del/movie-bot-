@@ -1595,21 +1595,17 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         db.upsert_user(user.id, user.username)
         log.info("User started bot: id=%s username=%s", user.id, user.username)
 
-    await update.message.reply_text(
-        add_bot_footer(WELCOME_TEXT),
+    _reset_pending_interaction_state(context.user_data, "home")
+    await _reply_replacing_screen(
+        update.message, context, add_bot_footer(WELCOME_TEXT),
         parse_mode=ParseMode.HTML,
         reply_markup=main_menu_keyboard(),
-    )
-    await update.message.reply_text(
-        add_bot_footer("دسترسی سریع همیشه از نوار پایین صفحه در دسترسه 👇"),
-        parse_mode=ParseMode.HTML,
-        reply_markup=navigation_keyboard(),
     )
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        add_bot_footer(HELP_TEXT),
+    await _reply_replacing_screen(
+        update.message, context, add_bot_footer(HELP_TEXT),
         parse_mode=ParseMode.HTML,
         reply_markup=back_to_menu_keyboard(),
     )
@@ -1619,22 +1615,22 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     config: Config = context.bot_data["config"]
     user = update.effective_user
     if user is None or config.admin_id is None or user.id != config.admin_id:
-        await update.message.reply_text("⛔ This command is for admins only.")
+        await _reply_replacing_screen(update.message, context, "⛔ This command is for admins only.")
         return
 
     db: Database = context.bot_data["db"]
-    await update.message.reply_text(f"👥 Total users: {db.user_count()}")
+    await _reply_replacing_screen(update.message, context, f"👥 Total users: {db.user_count()}")
 
 
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     config: Config = context.bot_data["config"]
     user = update.effective_user
     if user is None or config.admin_id is None or user.id != config.admin_id:
-        await update.message.reply_text("⛔ Admin only.")
+        await _reply_replacing_screen(update.message, context, "⛔ Admin only.")
         return
     context.user_data["awaiting_broadcast"] = True
-    await update.message.reply_text(
-        "📢 Send the message you want to broadcast to all users.",
+    await _reply_replacing_screen(
+        update.message, context, "📢 Send the message you want to broadcast to all users.",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="menu:home")]]),
     )
 
@@ -1643,8 +1639,8 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     db: Database = context.bot_data["db"]
     telegram_id = update.effective_user.id
     settings = db.get_user_settings(telegram_id)
-    await update.message.reply_text(
-        "⚙️ <b>Settings</b>",
+    await _reply_replacing_screen(
+        update.message, context, "⚙️ <b>Settings</b>",
         parse_mode=ParseMode.HTML,
         reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"], settings["family_mode"]),
     )
@@ -1655,13 +1651,14 @@ async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     telegram_id = update.effective_user.id
     history = db.get_search_history(telegram_id, limit=10)
     if not history:
-        await update.message.reply_text(
-            "📜 No search history yet.", reply_markup=back_to_menu_keyboard()
+        await _reply_replacing_screen(
+            update.message, context, "📜 No search history yet.",
+            reply_markup=back_to_menu_keyboard()
         )
         return
     lines = [f"• {_e(row['query'])} — <i>{row['searched_at']}</i>" for row in history]
-    await update.message.reply_text(
-        "📜 <b>Recent Searches:</b>\n\n" + "\n".join(lines),
+    await _reply_replacing_screen(
+        update.message, context, "📜 <b>Recent Searches:</b>\n\n" + "\n".join(lines),
         parse_mode=ParseMode.HTML,
         reply_markup=back_to_menu_keyboard(),
     )
@@ -1687,7 +1684,7 @@ async def cmd_mystats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         f"📈 <b>میانگین امتیاز:</b> {avg_str}\n"
         f"🔎 <b>آخرین جست‌وجو:</b> {last_search}\n"
     )
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard())
+    await _reply_replacing_screen(update.message, context, text, parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard())
 
 
 async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1706,8 +1703,8 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         writer.writerow(["watchlist", row["movie_id"], row["title"]])
 
     data = output.getvalue().encode("utf-8")
-    await update.message.reply_document(
-        document=data,
+    await _document_replacing_screen(
+        update.message, context, data,
         filename="moviebot_export.csv",
         caption="📤 <b>Your exported data</b>",
         parse_mode=ParseMode.HTML,
@@ -1744,6 +1741,20 @@ async def _delete_previous_screen(context: ContextTypes.DEFAULT_TYPE, chat_id: i
         await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
     except Exception as exc:
         log.debug("Could not delete previous screen %s: %s", message_id, exc)
+
+
+async def _reply_replacing_screen(message, context: ContextTypes.DEFAULT_TYPE, text: str, **kwargs):
+    """Send one new bot screen after removing the previous tracked screen."""
+    await _delete_previous_screen(context, message.chat_id)
+    sent = await message.reply_text(text, **kwargs)
+    return await _remember_screen(context, sent)
+
+
+async def _document_replacing_screen(message, context: ContextTypes.DEFAULT_TYPE, document, **kwargs):
+    """Send a document after removing the previous tracked screen."""
+    await _delete_previous_screen(context, message.chat_id)
+    sent = await message.reply_document(document=document, **kwargs)
+    return await _remember_screen(context, sent)
 
 
 async def _replace_callback_text(query, context: ContextTypes.DEFAULT_TYPE, text: str, **kwargs):
@@ -2874,7 +2885,7 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         context.user_data["awaiting_broadcast"] = False
         config: Config = context.bot_data["config"]
         if config.admin_id is None or telegram_id != config.admin_id:
-            await update.message.reply_text("⛔ Admin only.")
+            await _reply_replacing_screen(update.message, context, "⛔ Admin only.")
             return
         all_users = db.get_all_user_ids()
         sent = 0
@@ -2887,7 +2898,8 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 log.warning("Broadcast failed for user %s: %s", uid, exc)
                 failed += 1
             await asyncio.sleep(0.05)  # stay comfortably under Telegram's rate limits
-        await update.message.reply_text(
+        await _reply_replacing_screen(
+            update.message, context,
             f"📢 Broadcast complete.\n✅ Sent: {sent}\n❌ Failed: {failed}",
             reply_markup=back_to_menu_keyboard(),
         )
@@ -2900,11 +2912,12 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             data = await asyncio.to_thread(tmdb.search_person, query_text)
         except TMDbError as exc:
             log.error("Person search failed for '%s': %s", query_text, exc)
-            await update.message.reply_text("⚠️ Search is temporarily unavailable.")
+            await _reply_replacing_screen(update.message, context, "⚠️ Search is temporarily unavailable.")
             return
         people = data.get("results", [])
         if not people:
-            await update.message.reply_text(
+            await _reply_replacing_screen(
+                update.message, context,
                 f"😕 هنرمندی با نام «{query_text}» پیدا نشد.",
                 reply_markup=back_to_menu_keyboard(),
             )
@@ -2927,7 +2940,7 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         data = await asyncio.to_thread(tmdb.search_movies, query_text, include_adult=allow_adult)
     except TMDbError as exc:
         log.error("TMDb search failed for query='%s': %s", query_text, exc)
-        await update.message.reply_text("⚠️ Search is temporarily unavailable. Please try again shortly.")
+        await _reply_replacing_screen(update.message, context, "⚠️ Search is temporarily unavailable. Please try again shortly.")
         return
 
     results = data.get("results", [])
@@ -3101,8 +3114,8 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         message = update.effective_message
         if message is not None:
             try:
-                await message.reply_text(
-                    "⚠️ متأسفانه این بخش با خطا روبه‌رو شد. دوباره امتحان کن.",
+                await _reply_replacing_screen(
+                    message, context, "⚠️ متأسفانه این بخش با خطا روبه‌رو شد. دوباره امتحان کن.",
                     reply_markup=navigation_keyboard(),
                 )
             except Exception:
