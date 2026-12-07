@@ -71,6 +71,72 @@ class NavigationAndActionTests(unittest.TestCase):
 
 
 
+class ScreenLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_callback_text_edits_existing_screen_and_tracks_message(self):
+        class FakeQuery:
+            def __init__(self):
+                self.data = "menu:home"
+                self.message = SimpleNamespace(chat_id=10, message_id=20)
+                self.edited = None
+            async def edit_message_text(self, text, **kwargs):
+                self.edited = (text, kwargs)
+                return SimpleNamespace(message_id=20)
+        class FakeBot:
+            async def send_message(self, **kwargs):
+                raise AssertionError("Should edit the current screen")
+        query = FakeQuery()
+        context = SimpleNamespace(user_data={}, bot=FakeBot())
+        await movie_bot._replace_callback_text(query, context, "Screen B", reply_markup=None)
+        self.assertEqual(("Screen B", {"reply_markup": None}), query.edited)
+        self.assertEqual(20, context.user_data["active_screen_message_id"])
+
+    async def test_callback_text_replaces_media_message_when_edit_is_impossible(self):
+        from telegram.error import BadRequest
+        class FakeMessage:
+            chat_id = 10
+            def __init__(self):
+                self.deleted = False
+            async def delete(self):
+                self.deleted = True
+        class FakeQuery:
+            data = "menu:home"
+            def __init__(self):
+                self.message = FakeMessage()
+            async def edit_message_text(self, text, **kwargs):
+                raise BadRequest("There is no text in the message to edit")
+        class FakeBot:
+            async def send_message(self, **kwargs):
+                self.sent = kwargs
+                return SimpleNamespace(message_id=21)
+        query = FakeQuery()
+        bot = FakeBot()
+        context = SimpleNamespace(user_data={}, bot=bot)
+        await movie_bot._replace_callback_text(query, context, "Next screen")
+        self.assertTrue(query.message.deleted)
+        self.assertEqual("Next screen", bot.sent["text"])
+        self.assertEqual(21, context.user_data["active_screen_message_id"])
+
+    async def test_saved_list_page_edits_existing_message_instead_of_replying(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import AsyncMock
+        with tempfile.TemporaryDirectory() as folder:
+            db = movie_bot.Database(Path(folder) / "screen-test.sqlite3")
+            db.upsert_user(10, None)
+            db.add_favorite(10, 123, "Example Film")
+            query = SimpleNamespace(
+                edit_message_text=AsyncMock(return_value=SimpleNamespace(message_id=30)),
+                message=SimpleNamespace(chat_id=10, reply_text=AsyncMock()),
+            )
+            context = SimpleNamespace(
+                bot_data={"db": db},
+                user_data={"list_type": "favorites", "list_page": 0},
+                bot=SimpleNamespace(),
+            )
+            await movie_bot._render_paginated_list(query.message, context, 10, query=query)
+            query.edit_message_text.assert_awaited_once()
+            query.message.reply_text.assert_not_awaited()
+
 class FamilyAndDiscoveryTests(unittest.TestCase):
     def test_random_by_rating_uses_tmdb_parameter_name(self):
         client = movie_bot.TMDbClient("test-key")
