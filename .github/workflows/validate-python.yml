@@ -1,0 +1,29 @@
+name: Validate MovieBot
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Check Python syntax
+        run: python -m py_compile bot/bot.py
+      - name: Install runtime dependencies
+        run: python -m pip install -r bot/requirements.txt
+      - name: Verify persistent keyboard API
+        run: |
+          python - <<'PY'
+          from telegram import ReplyKeyboardMarkup
+          ReplyKeyboardMarkup(
+              [["Home", "Search"]],
+              resize_keyboard=True,
+              is_persistent=True,
+          )
+          print("ReplyKeyboardMarkup configuration OK")
+          PY
