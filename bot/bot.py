@@ -646,7 +646,34 @@ class TMDbClient:
         return self._get(f"/movie/{movie_id}/recommendations", params={"language": "en-US"}).get("results", [])
 
     def get_movie_reviews(self, movie_id: int) -> list[dict[str, Any]]:
-        return self._get(f"/movie/{movie_id}/reviews").get("results", [])
+        """Try English, unfiltered, and Persian; TMDb reviews are often not fa-IR."""
+        path = f"/movie/{movie_id}/reviews"
+        last_error: Optional[TMDbError] = None
+        successful_response = False
+
+        for language in ("en-US", None, "fa-IR"):
+            try:
+                payload = self._get(
+                    path,
+                    params={"page": 1, "language": language},
+                    use_cache=True,
+                )
+                successful_response = True
+                reviews = payload.get("results") or []
+                if reviews:
+                    return reviews
+            except TMDbError as exc:
+                last_error = exc
+                log.warning(
+                    "Reviews lookup failed for movie=%s language=%s: %s",
+                    movie_id,
+                    language or "unfiltered",
+                    exc,
+                )
+
+        if not successful_response and last_error is not None:
+            raise last_error
+        return []
 
     # --- TV ---
     def get_tv_trending(self, time_window: str = "week") -> list[dict[str, Any]]:
@@ -961,7 +988,7 @@ def format_review(review: dict[str, Any]) -> str:
     if len(content) > 800:
         content = content[:797] + "..."
     rating_str = f"⭐ {rating}/10" if rating else ""
-    return add_bot_footer(f"📝 <b>نقد {author}</b> {rating_str}\n\n{content}")
+    return f"📝 <b>نقد {author}</b> {rating_str}\n\n{content}"
 
 
 def format_season_caption(season: dict[str, Any], tv_title: str) -> str:
@@ -1036,16 +1063,15 @@ MOODS: dict[str, dict[str, Any]] = {
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
-    """Compact, clearly grouped inline menu."""
+    """Trend-forward menu: trending and mood discovery are the first actions."""
     buttons = [
-        [InlineKeyboardButton("✨ انتخاب فیلم بر اساس وایب", callback_data="menu:mood")],
         [
-            InlineKeyboardButton("🔥 ترندها", callback_data="menu:trending"),
-            InlineKeyboardButton("💎 جواهر پنهان", callback_data="menu:hidden_gem"),
+            InlineKeyboardButton("🔥 ترندهای داغ", callback_data="menu:trending"),
+            InlineKeyboardButton("✨ انتخاب با وایب", callback_data="menu:mood"),
         ],
         [
             InlineKeyboardButton("🎲 سورپرایزم کن", callback_data="menu:random"),
-            InlineKeyboardButton("🏆 برترین‌ها", callback_data="menu:top_rated"),
+            InlineKeyboardButton("💎 جواهر پنهان", callback_data="menu:hidden_gem"),
         ],
         [
             InlineKeyboardButton("🔎 جست‌وجوی فیلم", callback_data="menu:search"),
@@ -1058,6 +1084,10 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton("❤️ علاقه‌مندی‌ها", callback_data="menu:favorites"),
             InlineKeyboardButton("📌 واچ‌لیست", callback_data="menu:watchlist"),
+        ],
+        [
+            InlineKeyboardButton("🏆 برترین‌ها", callback_data="menu:top_rated"),
+            InlineKeyboardButton("🗓 تازه‌ها", callback_data="menu:now_playing"),
         ],
         [
             InlineKeyboardButton("🎬 مجموعه‌ها", callback_data="menu:collections"),
@@ -1073,7 +1103,6 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
         ],
     ]
     return InlineKeyboardMarkup(buttons)
-
 
 def navigation_keyboard() -> ReplyKeyboardMarkup:
     """Persistent bottom navigation for the most common actions."""
@@ -1151,40 +1180,37 @@ def movie_actions_keyboard(
     is_watchlist: bool,
     user_rating: Optional[int],
     refresh_callback: str = "menu:random",
-    refresh_label: str = "🎲 Another Random",
+    refresh_label: str = "🎲 یکی دیگه نشون بده",
     trailer_url: Optional[str] = None,
 ) -> InlineKeyboardMarkup:
-    fav_label = "💔 حذف از علاقه‌مندی" if is_favorite else "❤️ افزودن به علاقه‌مندی"
-    wl_label = "➖ حذف از واچ‌لیست" if is_watchlist else "📌 افزودن به واچ‌لیست"
+    fav_label = "💔 حذف از علاقه‌مندی" if is_favorite else "❤️ ذخیره"
+    wl_label = "➖ حذف از واچ‌لیست" if is_watchlist else "📌 بعداً می‌بینم"
     wl_data = f"unwl:{movie_id}" if is_watchlist else f"wl:{movie_id}"
-    rate_label = f"⭐ امتیاز شما: {user_rating}/10" if user_rating else "⭐ امتیاز دادن"
+    rate_label = f"⭐ امتیاز {user_rating}/10" if user_rating else "⭐ امتیاز بده"
 
-    top_row = [
-        InlineKeyboardButton(fav_label, callback_data=f"fav:{movie_id}"),
-        InlineKeyboardButton(wl_label, callback_data=wl_data),
-    ]
-    second_row = [
-        InlineKeyboardButton(rate_label, callback_data=f"ratemenu:{movie_id}"),
+    first_row = [
+        InlineKeyboardButton("📝 نقدها", callback_data=f"reviews:{movie_id}"),
+        InlineKeyboardButton("🧩 مشابه‌ها", callback_data=f"similar:{movie_id}"),
     ]
     if trailer_url:
-        second_row.append(InlineKeyboardButton("🎬 تریلر", url=trailer_url))
+        first_row.append(InlineKeyboardButton("🎬 تریلر", url=trailer_url))
 
-    buttons = [
-        top_row,
-        second_row,
+    return InlineKeyboardMarkup([
+        first_row,
         [
-            InlineKeyboardButton("🧩 مشابه‌ها", callback_data=f"similar:{movie_id}"),
-            InlineKeyboardButton("🎯 پیشنهادهای مرتبط", callback_data=f"rec:{movie_id}"),
+            InlineKeyboardButton(fav_label, callback_data=f"fav:{movie_id}"),
+            InlineKeyboardButton(wl_label, callback_data=wl_data),
         ],
         [
-            InlineKeyboardButton("📝 نقدها", callback_data=f"reviews:{movie_id}"),
+            InlineKeyboardButton(rate_label, callback_data=f"ratemenu:{movie_id}"),
+            InlineKeyboardButton("🎯 مرتبط", callback_data=f"rec:{movie_id}"),
+        ],
+        [
             InlineKeyboardButton("📤 اشتراک‌گذاری", switch_inline_query=f"id{movie_id}"),
+            InlineKeyboardButton("🏠 خانه", callback_data="menu:home"),
         ],
         [InlineKeyboardButton(refresh_label, callback_data=refresh_callback)],
-        [InlineKeyboardButton("⬅ Main Menu", callback_data="menu:home")],
-    ]
-    return InlineKeyboardMarkup(buttons)
-
+    ])
 
 def tv_actions_keyboard(
     tv_id: int,
@@ -1899,7 +1925,6 @@ async def _show_paginated_list(query, context: ContextTypes.DEFAULT_TYPE, telegr
 
 async def on_favorite_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
     db: Database = context.bot_data["db"]
     tmdb: TMDbClient = context.bot_data["tmdb"]
     telegram_id = query.from_user.id
@@ -1914,15 +1939,14 @@ async def on_favorite_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
         except TMDbError:
             title = "Unknown"
         added = db.add_favorite(telegram_id, movie_id, title)
-        await query.answer("Added to favorites ❤️" if added else "Already in favorites", show_alert=False)
+        await query.answer("به علاقه‌مندی‌ها اضافه شد ❤️" if added else "از قبل ذخیره شده بود", show_alert=False)
     elif action == "unfav":
         db.remove_favorite(telegram_id, movie_id)
-        await query.answer("Removed from favorites 💔", show_alert=False)
+        await query.answer("از علاقه‌مندی‌ها حذف شد 💔", show_alert=False)
 
 
 async def on_watchlist_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
     db: Database = context.bot_data["db"]
     tmdb: TMDbClient = context.bot_data["tmdb"]
     telegram_id = query.from_user.id
@@ -1937,10 +1961,10 @@ async def on_watchlist_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         except TMDbError:
             title = "Unknown"
         added = db.add_watchlist(telegram_id, movie_id, title)
-        await query.answer("Added to watchlist 📋" if added else "Already in watchlist", show_alert=False)
+        await query.answer("به واچ‌لیست اضافه شد 📌" if added else "از قبل در واچ‌لیست بود", show_alert=False)
     elif action == "unwl":
         db.remove_watchlist(telegram_id, movie_id)
-        await query.answer("Removed from watchlist ➖", show_alert=False)
+        await query.answer("از واچ‌لیست حذف شد", show_alert=False)
 
 
 async def on_rating_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1955,7 +1979,6 @@ async def on_rating_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 async def on_rating_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
     db: Database = context.bot_data["db"]
     telegram_id = query.from_user.id
 
@@ -1964,7 +1987,7 @@ async def on_rating_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     rating = int(rating_str)
 
     db.add_rating(telegram_id, movie_id, rating)
-    await query.answer(f"Rated {rating}/10 ⭐", show_alert=False)
+    await query.answer(f"امتیاز {rating}/10 ثبت شد ⭐", show_alert=False)
     await query.message.reply_text(
         f"✅ امتیاز {rating}/10 ثبت شد.",
         reply_markup=back_to_menu_keyboard(),
@@ -1980,7 +2003,7 @@ async def on_similar_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
     try:
-        similar = tmdb.get_similar_movies(movie_id)
+        similar = await asyncio.to_thread(tmdb.get_similar_movies, movie_id)
     except TMDbError as exc:
         log.error("Failed to fetch similar movies for id=%s: %s", movie_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -1991,7 +2014,7 @@ async def on_similar_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     await query.message.reply_text(
-        "👍 <b>Similar Movies:</b>",
+        add_bot_footer("🧩 <b>فیلم‌های مشابه</b>"),
         parse_mode=ParseMode.HTML,
         reply_markup=search_results_keyboard(similar[:6], prefix="view"),
     )
@@ -2004,7 +2027,7 @@ async def on_recommendation_button(update: Update, context: ContextTypes.DEFAULT
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
     try:
-        recs = tmdb.get_movie_recommendations(movie_id)
+        recs = await asyncio.to_thread(tmdb.get_movie_recommendations, movie_id)
     except TMDbError as exc:
         log.error("Failed to fetch recommendations for id=%s: %s", movie_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2015,7 +2038,7 @@ async def on_recommendation_button(update: Update, context: ContextTypes.DEFAULT
         return
 
     await query.message.reply_text(
-        "🎯 <b>Recommended for you:</b>",
+        add_bot_footer("🎯 <b>پیشنهادهای مرتبط</b>"),
         parse_mode=ParseMode.HTML,
         reply_markup=search_results_keyboard(recs[:6], prefix="view"),
     )
@@ -2023,29 +2046,54 @@ async def on_recommendation_button(update: Update, context: ContextTypes.DEFAULT
 
 async def on_reviews_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
+    await query.answer("در حال دریافت نقدها…")
     movie_id = int(query.data.split(":", 1)[1])
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
+    progress = await query.message.reply_text("⏳ دارم نقدهای این فیلم رو پیدا می‌کنم…")
+
     try:
-        reviews = tmdb.get_movie_reviews(movie_id)
+        # requests is synchronous; keep network access off Telegram's event loop.
+        reviews = await asyncio.to_thread(tmdb.get_movie_reviews, movie_id)
     except TMDbError as exc:
-        log.error("Failed to fetch reviews for id=%s: %s", movie_id, exc)
-        await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
+        log.error("Failed to fetch reviews for movie=%s: %s", movie_id, exc)
+        await progress.edit_text(
+            "⚠️ دریافت نقدها از TMDb با خطا روبه‌رو شد. کمی بعد دوباره امتحان کن.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 تلاش دوباره", callback_data=f"reviews:{movie_id}")],
+                [InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu:home")],
+            ]),
+        )
         return
 
     if not reviews:
-        await query.message.reply_text("😕 نقدی برای این فیلم پیدا نشد.")
+        await progress.edit_text(
+            add_bot_footer(
+                "📝 <b>برای این فیلم هنوز نقدی در TMDb ثبت نشده.</b>\n"
+                "این یعنی فعلاً نقدی برای نمایش وجود ندارد، نه اینکه دکمه خراب باشد."
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🌐 صفحه نقدهای TMDb", url=f"https://www.themoviedb.org/movie/{movie_id}/reviews")],
+                [InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu:home")],
+            ]),
+        )
         return
 
-    review = reviews[0]
-    text = format_review(review)
-    await query.message.reply_text(
-        text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=back_to_menu_keyboard(),
+    selected = reviews[:3]
+    review_text = "\n\n━━━━━━━━━━━━━━\n\n".join(
+        format_review(review) for review in selected
     )
-
+    header = f"📝 <b>نقدهای کاربران</b> · نمایش {len(selected)} نقد"
+    await progress.edit_text(
+        add_bot_footer(f"{header}\n\n{review_text}"),
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🌐 همه نقدها در TMDb", url=f"https://www.themoviedb.org/movie/{movie_id}/reviews")],
+            [InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu:home")],
+        ]),
+        disable_web_page_preview=True,
+    )
 
 # --- Genre / Collection / View / Person / Page / Seasons ---
 
@@ -2257,7 +2305,6 @@ async def on_noop_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 async def on_settings_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
     db: Database = context.bot_data["db"]
     telegram_id = query.from_user.id
     action = query.data.split(":", 1)[1]
@@ -2267,8 +2314,9 @@ async def on_settings_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE)
         new_val = 0 if settings["daily_recommendation"] else 1
         db.update_user_settings(telegram_id, daily_recommendation=new_val)
         settings = db.get_user_settings(telegram_id)
+        await query.answer("تنظیمات ذخیره شد ✅", show_alert=False)
         await query.message.reply_text(
-            "⚙️ <b>Settings updated.</b>",
+            "⚙️ <b>تنظیمات ذخیره شد.</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"]),
         )
@@ -2277,14 +2325,15 @@ async def on_settings_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE)
         new_val = 0 if settings["adult_filter"] else 1
         db.update_user_settings(telegram_id, adult_filter=new_val)
         settings = db.get_user_settings(telegram_id)
+        await query.answer("تنظیمات ذخیره شد ✅", show_alert=False)
         await query.message.reply_text(
-            "⚙️ <b>Settings updated.</b>",
+            "⚙️ <b>تنظیمات ذخیره شد.</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"]),
         )
     elif action == "history":
         db.clear_search_history(telegram_id)
-        await query.answer("History cleared 🗑", show_alert=False)
+        await query.answer("تاریخچه پاک شد 🗑", show_alert=False)
         await query.message.reply_text("📜 تاریخچه جستجو پاک شد.", reply_markup=back_to_menu_keyboard())
 
 
