@@ -70,5 +70,110 @@ class NavigationAndActionTests(unittest.TestCase):
         self.assertEqual("Dune: Part Two", movie_bot._title_from_movie_message(message, 101))
 
 
+
+class FamilyAndDiscoveryTests(unittest.TestCase):
+    def test_family_mode_persists_in_user_settings(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            db = movie_bot.Database(Path(folder) / "test.sqlite3")
+            defaults = db.get_user_settings(12345)
+            self.assertEqual(0, defaults["family_mode"])
+            db.update_user_settings(12345, family_mode=1)
+            self.assertEqual(1, db.get_user_settings(12345)["family_mode"])
+
+    def test_movie_family_rating_accepts_german_fsk_zero_and_six_only(self):
+        self.assertTrue(movie_bot._has_family_movie_rating([
+            {"iso_3166_1": "DE", "release_dates": [{"certification": "6"}]}
+        ]))
+        self.assertTrue(movie_bot._has_family_movie_rating([
+            {"iso_3166_1": "DE", "release_dates": [{"certification": "0"}]}
+        ]))
+        self.assertFalse(movie_bot._has_family_movie_rating([
+            {"iso_3166_1": "DE", "release_dates": [{"certification": "12"}]}
+        ]))
+        self.assertFalse(movie_bot._has_family_movie_rating([]))
+
+    def test_tv_family_rating_uses_explicit_child_ratings(self):
+        self.assertTrue(movie_bot._has_family_tv_rating([
+            {"iso_3166_1": "DE", "rating": "6"}
+        ]))
+        self.assertTrue(movie_bot._has_family_tv_rating([
+            {"iso_3166_1": "US", "rating": "TV-PG"}
+        ]))
+        self.assertFalse(movie_bot._has_family_tv_rating([
+            {"iso_3166_1": "US", "rating": "TV-MA"}
+        ]))
+        self.assertFalse(movie_bot._has_family_tv_rating([]))
+
+    def test_family_movie_discovery_uses_german_fsk_limit(self):
+        client = movie_bot.TMDbClient("test-key")
+        captured = {}
+        def fake_get(path, params=None, use_cache=True):
+            captured["path"] = path
+            captured["params"] = params
+            return {"results": [{"id": 99}]}
+        client._get = fake_get
+        result = client.get_random_movie(family_mode=True)
+        self.assertEqual(99, result["id"])
+        self.assertEqual("/discover/movie", captured["path"])
+        self.assertEqual("DE", captured["params"]["certification_country"])
+        self.assertEqual("6", captured["params"]["certification.lte"])
+        self.assertEqual("false", captured["params"]["include_adult"])
+
+    def test_anime_discovery_uses_tv_endpoint_and_japanese_language(self):
+        client = movie_bot.TMDbClient("test-key")
+        captured = {}
+        def fake_get(path, params=None, use_cache=True):
+            captured["path"] = path
+            captured["params"] = params
+            return {"results": [{"id": 42, "name": "Anime series"}]}
+        client._get = fake_get
+        client.filter_family_tv = lambda results: results
+        result = client.get_random_anime("16,10759", family_mode=True)
+        self.assertEqual("Anime series", result["name"])
+        self.assertEqual("/discover/tv", captured["path"])
+        self.assertEqual("ja", captured["params"]["with_original_language"])
+        self.assertEqual("16,10759", captured["params"]["with_genres"])
+
+    def test_anime_genre_menu_and_quiz_offer_multiple_options(self):
+        anime_keyboard = movie_bot.anime_genres_keyboard()
+        callbacks = [button.callback_data for row in anime_keyboard.inline_keyboard for button in row]
+        self.assertIn("animegenre:16", callbacks)
+        self.assertIn("animegenre:16,10751", callbacks)
+        self.assertGreaterEqual(len(movie_bot.ANIME_GENRES), 8)
+        options = [
+            {"id": 1, "title": "One"}, {"id": 2, "title": "Two"},
+            {"id": 3, "title": "Three"}, {"id": 4, "title": "Four"},
+        ]
+        quiz = movie_bot.quiz_keyboard(3, options)
+        quiz_callbacks = [
+            button.callback_data for row in quiz.inline_keyboard for button in row
+            if button.callback_data and button.callback_data.startswith("quiz:")
+        ]
+        self.assertEqual(4, len(quiz_callbacks))
+        self.assertTrue(all(value.startswith("quiz:3:") for value in quiz_callbacks))
+
+    def test_reviews_prefer_persian_translation_when_present(self):
+        rendered = movie_bot.format_review({
+            "author": "A Reviewer",
+            "content": "Original English review.",
+            "translated_content": "این نقد به فارسی ترجمه شده است.",
+        })
+        self.assertIn("ترجمه فارسی", rendered)
+        self.assertIn("این نقد به فارسی ترجمه شده است.", rendered)
+        self.assertNotIn("Original English review.", rendered)
+
+    def test_age_rating_labels_are_persian_and_region_aware(self):
+        movie_label = movie_bot._format_certification([
+            {"iso_3166_1": "DE", "release_dates": [{"certification": "6"}]}
+        ])
+        tv_label = movie_bot._format_tv_certification([
+            {"iso_3166_1": "DE", "rating": "6"}
+        ])
+        self.assertIn("FSK 6", movie_label)
+        self.assertIn("۶+", tv_label)
+
+
 if __name__ == "__main__":
     unittest.main()
