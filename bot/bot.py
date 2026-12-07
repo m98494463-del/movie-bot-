@@ -2261,8 +2261,12 @@ async def on_similar_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     movie_id = int(query.data.split(":", 1)[1])
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(query.from_user.id)["family_mode"])
     try:
         similar = await asyncio.to_thread(tmdb.get_similar_movies, movie_id)
+        if family_mode:
+            similar = await asyncio.to_thread(tmdb.filter_family_movies, similar)
     except TMDbError as exc:
         log.error("Failed to fetch similar movies for id=%s: %s", movie_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2285,8 +2289,12 @@ async def on_recommendation_button(update: Update, context: ContextTypes.DEFAULT
     movie_id = int(query.data.split(":", 1)[1])
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(query.from_user.id)["family_mode"])
     try:
         recs = await asyncio.to_thread(tmdb.get_movie_recommendations, movie_id)
+        if family_mode:
+            recs = await asyncio.to_thread(tmdb.filter_family_movies, recs)
     except TMDbError as exc:
         log.error("Failed to fetch recommendations for id=%s: %s", movie_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2340,6 +2348,13 @@ async def on_reviews_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     selected = reviews[:3]
+    # Translation runs off the asyncio event loop. If translation fails, the
+    # original review remains visible and is labelled as such.
+    for review in selected:
+        original = review.get("content", "")
+        translated = await asyncio.to_thread(translate_review_to_persian, original)
+        if translated and translated != original:
+            review["translated_content"] = translated
     review_text = "\n\n━━━━━━━━━━━━━━\n\n".join(
         format_review(review) for review in selected
     )
@@ -2361,10 +2376,12 @@ async def on_genre_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await query.answer()
     genre_id = query.data.split(":", 1)[1]
     tmdb: TMDbClient = context.bot_data["tmdb"]
+    db: Database = context.bot_data["db"]
     telegram_id = query.from_user.id
+    family_mode = bool(db.get_user_settings(telegram_id)["family_mode"])
 
     try:
-        movie = await asyncio.to_thread(tmdb.get_random_by_genre, genre_id)
+        movie = await asyncio.to_thread(tmdb.get_random_by_genre, genre_id, family_mode)
     except TMDbError as exc:
         log.error("TMDb genre discover failed for genre=%s: %s", genre_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2387,8 +2404,12 @@ async def on_mood_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     tmdb: TMDbClient = context.bot_data["tmdb"]
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(query.from_user.id)["family_mode"])
     try:
-        movie = await asyncio.to_thread(tmdb.get_random_by_mood, mood["genres"], mood["rating"])
+        movie = await asyncio.to_thread(
+            tmdb.get_random_by_mood, mood["genres"], mood["rating"], family_mode
+        )
     except TMDbError as exc:
         log.error("Mood discovery failed for mood=%s: %s", mood_key, exc)
         await query.message.reply_text("⚠️ سرویس فیلم موقتاً در دسترس نیست. کمی بعد دوباره امتحان کن.")
@@ -2450,6 +2471,44 @@ async def on_view_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await _send_movie(query, context, movie, telegram_id)
 
 
+async def on_anime_genre_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    genre_ids = query.data.split(":", 1)[1]
+    tmdb: TMDbClient = context.bot_data["tmdb"]
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(query.from_user.id)["family_mode"])
+    try:
+        show = await asyncio.to_thread(tmdb.get_random_anime, genre_ids, family_mode)
+    except TMDbError as exc:
+        log.error("Anime series discovery failed for genres=%s: %s", genre_ids, exc)
+        await query.message.reply_text("⚠️ دریافت انیمه موقتاً با خطا روبه‌رو شد؛ دوباره امتحان کن.")
+        return
+    if show is None:
+        await query.message.reply_text(
+            "برای این ژانر سریال انیمه‌ای با رده‌بندی انتخاب‌شده پیدا نشد.",
+            reply_markup=anime_genres_keyboard(),
+        )
+        return
+    await _send_tv_or_anime(
+        query, context, show, "anime_tv",
+        refresh_action=f"animegenre:{genre_ids}",
+        refresh_label="🔄 انیمه بعدی از همین ژانر",
+    )
+
+
+async def on_quiz_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    _, correct_raw, selected_raw = query.data.split(":")
+    correct_id = int(correct_raw)
+    selected_id = int(selected_raw)
+    if selected_id == correct_id:
+        await query.answer("آفرین! جواب درست بود 🎉", show_alert=True)
+    else:
+        await query.answer("این گزینه درست نبود؛ جواب صحیح را در ادامه می‌بینی.", show_alert=True)
+    await _send_movie(query, context, {"id": correct_id}, query.from_user.id)
+
+
 async def on_view_tv_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
@@ -2463,7 +2522,7 @@ async def on_view_tv_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
         return
 
-    await _send_tv_or_anime(query, context, show, "tv", refresh_action="tv", refresh_label="🔄 سریال دیگر")
+    await _send_tv_or_anime(query, context, show, "tv", refresh_action="menu:tv", refresh_label="🔄 سریال دیگر")
 
 
 async def on_person_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2590,6 +2649,23 @@ async def on_settings_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE)
             parse_mode=ParseMode.HTML,
             reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"], settings["family_mode"]),
         )
+    elif action == "family":
+        settings = db.get_user_settings(telegram_id)
+        new_val = 0 if settings["family_mode"] else 1
+        db.update_user_settings(telegram_id, family_mode=new_val)
+        settings = db.get_user_settings(telegram_id)
+        message = (
+            "👨‍👩‍👧‍👦 حالت خانوادگی روشن شد؛ پیشنهادها و جست‌وجوها فقط عنوان‌های دارای رده‌بندی مناسب خانواده را نشان می‌دهند."
+            if new_val else "حالت خانوادگی خاموش شد؛ فیلتر سخت‌گیرانه رده سنی برداشته شد."
+        )
+        await query.answer("تنظیمات ذخیره شد ✅", show_alert=False)
+        await query.message.reply_text(
+            message,
+            reply_markup=settings_keyboard(
+                settings["language"], settings["daily_recommendation"],
+                settings["adult_filter"], settings["family_mode"],
+            ),
+        )
     elif action == "history":
         db.clear_search_history(telegram_id)
         await query.answer("تاریخچه پاک شد 🗑", show_alert=False)
@@ -2676,6 +2752,8 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     results = data.get("results", [])
     total_pages = data.get("total_pages", 1)
+    if user_settings["family_mode"]:
+        results = await asyncio.to_thread(tmdb.filter_family_movies, results)
 
     if not results:
         await update.message.reply_text(
@@ -2725,6 +2803,8 @@ async def on_search_page_button(update: Update, context: ContextTypes.DEFAULT_TY
 
     results = data.get("results", [])
     total_pages = data.get("total_pages", 1)
+    if user_settings["family_mode"]:
+        results = await asyncio.to_thread(tmdb.filter_family_movies, results)
 
     if not results:
         await query.message.reply_text("😕 No more results.")
@@ -2932,6 +3012,8 @@ def build_application(config: Config) -> Application:
     application.add_handler(CallbackQueryHandler(on_recommendation_button, pattern=r"^rec:"))
     application.add_handler(CallbackQueryHandler(on_reviews_button, pattern=r"^reviews:"))
     application.add_handler(CallbackQueryHandler(on_genre_button, pattern=r"^genre:"))
+    application.add_handler(CallbackQueryHandler(on_anime_genre_button, pattern=r"^animegenre:"))
+    application.add_handler(CallbackQueryHandler(on_quiz_answer, pattern=r"^quiz:"))
     application.add_handler(CallbackQueryHandler(on_mood_button, pattern=r"^mood:"))
     application.add_handler(CallbackQueryHandler(on_collection_button, pattern=r"^collection:"))
     application.add_handler(CallbackQueryHandler(on_view_button, pattern=r"^view:"))
