@@ -47,6 +47,7 @@ from dotenv import load_dotenv
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
     Update,
     InlineQueryResultArticle,
     InputTextMessageContent,
@@ -77,7 +78,17 @@ LOGS_DIR.mkdir(exist_ok=True)
 DB_PATH = DATA_DIR / "movie_bot.db"
 LOG_PATH = LOGS_DIR / "bot.log"
 
-__version__ = "4.0.0"
+__version__ = "4.1.0"
+
+BOT_USERNAME = ""
+
+
+def add_bot_footer(text: str) -> str:
+    """Append the live bot username to a user-facing post when available."""
+    if not BOT_USERNAME:
+        return text
+    username = html.escape(BOT_USERNAME, quote=True)
+    return f'{text.rstrip()}\\n\\n<a href="https://t.me/{username}">@{username}</a>'
 
 
 @dataclass(frozen=True)
@@ -890,7 +901,7 @@ def format_movie_caption(
         stars = "⭐" * (user_rating // 2) + ("½" if user_rating % 2 else "")
         user_rating_line = f"\n🎯 <b>امتیاز شما:</b> {stars} ({user_rating}/10)"
 
-    return (
+    return add_bot_footer(
         f"{icon} <b>{title}</b> ({year})\n"
         f"⭐ <b>امتیاز:</b> {rating:.1f}/10 <i>({vote_count:,} رأی)</i>\n"
         f"{genre_line}"
@@ -932,7 +943,7 @@ def format_person_caption(person: dict[str, Any]) -> str:
         links.append(f'<a href="https://www.themoviedb.org/person/{tmdb_id}">📊 TMDb</a>')
     links_line = " | ".join(links) + "\n" if links else ""
 
-    return (
+    return add_bot_footer(
         f"🎭 <b>{name}</b>\n"
         f"🎬 <b>حرفه:</b> {known_for}\n"
         f"🎂 <b>تولد:</b> {birthday}\n"
@@ -950,7 +961,7 @@ def format_review(review: dict[str, Any]) -> str:
     if len(content) > 800:
         content = content[:797] + "..."
     rating_str = f"⭐ {rating}/10" if rating else ""
-    return f"📝 <b>نقد {author}</b> {rating_str}\n\n{content}"
+    return add_bot_footer(f"📝 <b>نقد {author}</b> {rating_str}\n\n{content}")
 
 
 def format_season_caption(season: dict[str, Any], tv_title: str) -> str:
@@ -961,7 +972,7 @@ def format_season_caption(season: dict[str, Any], tv_title: str) -> str:
     episodes = season.get("episodes", [])
     episode_count = len(episodes)
     air_date = season.get("air_date") or "----"
-    return (
+    return add_bot_footer(
         f"📺 <b>{_e(tv_title)}</b> — {name}\n"
         f"📅 <b>تاریخ پخش:</b> {air_date}\n"
         f"📊 <b>تعداد قسمت:</b> {episode_count}\n\n"
@@ -1025,10 +1036,11 @@ MOODS: dict[str, dict[str, Any]] = {
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
+    """Compact, clearly grouped inline menu."""
     buttons = [
-        [InlineKeyboardButton("✨ امشب چی ببینم؟ | انتخاب با وایب", callback_data="menu:mood")],
+        [InlineKeyboardButton("✨ انتخاب فیلم بر اساس وایب", callback_data="menu:mood")],
         [
-            InlineKeyboardButton("🔥 ترندهای روز", callback_data="menu:trending"),
+            InlineKeyboardButton("🔥 ترندها", callback_data="menu:trending"),
             InlineKeyboardButton("💎 جواهر پنهان", callback_data="menu:hidden_gem"),
         ],
         [
@@ -1036,36 +1048,54 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("🏆 برترین‌ها", callback_data="menu:top_rated"),
         ],
         [
+            InlineKeyboardButton("🔎 جست‌وجوی فیلم", callback_data="menu:search"),
+            InlineKeyboardButton("🎭 ژانرها", callback_data="menu:genres"),
+        ],
+        [
             InlineKeyboardButton("📺 سریال", callback_data="menu:tv"),
             InlineKeyboardButton("🎌 انیمه", callback_data="menu:anime"),
         ],
         [
-            InlineKeyboardButton("🎭 ژانرها", callback_data="menu:genres"),
-            InlineKeyboardButton("🎬 مجموعه‌ها", callback_data="menu:collections"),
-        ],
-        [
-            InlineKeyboardButton("🍿 تازه‌اکران‌ها", callback_data="menu:now_playing"),
-            InlineKeyboardButton("🗓 به‌زودی", callback_data="menu:upcoming"),
-        ],
-        [
-            InlineKeyboardButton("❤️ موردعلاقه‌ها", callback_data="menu:favorites"),
+            InlineKeyboardButton("❤️ علاقه‌مندی‌ها", callback_data="menu:favorites"),
             InlineKeyboardButton("📌 واچ‌لیست", callback_data="menu:watchlist"),
         ],
         [
-            InlineKeyboardButton("📊 پروفایل سینمایی", callback_data="menu:stats"),
+            InlineKeyboardButton("🎬 مجموعه‌ها", callback_data="menu:collections"),
+            InlineKeyboardButton("🔍 جست‌وجوی بازیگر", callback_data="menu:person"),
+        ],
+        [
+            InlineKeyboardButton("📊 پروفایل", callback_data="menu:stats"),
             InlineKeyboardButton("⚙️ تنظیمات", callback_data="menu:settings"),
         ],
         [
-            InlineKeyboardButton("🔎 جست‌وجوی بازیگر", callback_data="menu:person"),
             InlineKeyboardButton("📜 تاریخچه", callback_data="menu:history"),
-        ],
-        [
-            InlineKeyboardButton("📤 خروجی اطلاعات", callback_data="menu:export"),
             InlineKeyboardButton("❔ راهنما", callback_data="menu:help"),
         ],
     ]
     return InlineKeyboardMarkup(buttons)
 
+
+def navigation_keyboard() -> ReplyKeyboardMarkup:
+    """Persistent bottom navigation for the most common actions."""
+    return ReplyKeyboardMarkup(
+        [
+            ["🏠 خانه", "✨ وایب", "🔥 ترندها"],
+            ["🔎 جست‌وجو", "❤️ علاقه‌مندی", "📌 واچ‌لیست"],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="اسم فیلم را بنویس یا از منوی پایین انتخاب کن…",
+    )
+
+
+NAVIGATION_ACTIONS = {
+    "🏠 خانه": "home",
+    "✨ وایب": "mood",
+    "🔥 ترندها": "trending",
+    "🔎 جست‌وجو": "search",
+    "❤️ علاقه‌مندی": "favorites",
+    "📌 واچ‌لیست": "watchlist",
+}
 
 def mood_keyboard() -> InlineKeyboardMarkup:
     rows = []
@@ -1311,13 +1341,21 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         log.info("User started bot: id=%s username=%s", user.id, user.username)
 
     await update.message.reply_text(
-        WELCOME_TEXT, parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard()
+        add_bot_footer(WELCOME_TEXT),
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_menu_keyboard(),
+    )
+    await update.message.reply_text(
+        "دسترسی سریع همیشه از نوار پایین صفحه در دسترسه 👇",
+        reply_markup=navigation_keyboard(),
     )
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        HELP_TEXT, parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard()
+        add_bot_footer(HELP_TEXT),
+        parse_mode=ParseMode.HTML,
+        reply_markup=back_to_menu_keyboard(),
     )
 
 
@@ -1548,6 +1586,55 @@ async def _send_person(update_or_query, context: ContextTypes.DEFAULT_TYPE, pers
 
 # --- Menu button handler ---
 
+async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle persistent bottom-bar buttons without treating them as searches."""
+    message = update.message
+    if message is None or not message.text:
+        return
+    action = NAVIGATION_ACTIONS.get(message.text.strip())
+    if action is None:
+        return
+
+    telegram_id = update.effective_user.id
+    tmdb: TMDbClient = context.bot_data["tmdb"]
+
+    try:
+        if action == "home":
+            await message.reply_text(
+                add_bot_footer(WELCOME_TEXT),
+                parse_mode=ParseMode.HTML,
+                reply_markup=main_menu_keyboard(),
+            )
+        elif action == "mood":
+            await message.reply_text(
+                add_bot_footer("🌈 <b>الان چه وایبی داری؟</b>\nیکی رو انتخاب کن تا یه فیلم متناسب پیدا کنیم:"),
+                parse_mode=ParseMode.HTML,
+                reply_markup=mood_keyboard(),
+            )
+        elif action == "search":
+            await message.reply_text(
+                "🔎 اسم فیلم را بفرست؛ جست‌وجو را همین‌جا انجام می‌دهم.",
+                reply_markup=navigation_keyboard(),
+            )
+        elif action == "trending":
+            movies = tmdb.get_trending("movie", "week")[:8]
+            if not movies:
+                await message.reply_text("فعلاً فیلم ترندی پیدا نشد.")
+                return
+            await message.reply_text(
+                add_bot_footer("🔥 <b>فیلم‌های ترند این هفته</b>\nبرای دیدن جزئیات، یکی را انتخاب کن:"),
+                parse_mode=ParseMode.HTML,
+                reply_markup=search_results_keyboard(movies, prefix="view"),
+            )
+        elif action in ("favorites", "watchlist"):
+            context.user_data["list_type"] = action
+            context.user_data["list_page"] = 0
+            await _render_paginated_list(message, context, telegram_id)
+    except TMDbError as exc:
+        log.error("Bottom navigation action '%s' failed: %s", action, exc)
+        await message.reply_text("⚠️ سرویس فیلم موقتاً در دسترس نیست. کمی بعد دوباره امتحان کن.")
+
+
 async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
@@ -1559,7 +1646,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     try:
         if action == "home":
             await query.message.reply_text(
-                WELCOME_TEXT, parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard()
+                add_bot_footer(WELCOME_TEXT), parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard()
             )
 
         elif action == "mood":
@@ -1579,7 +1666,13 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         elif action == "help":
             await query.message.reply_text(
-                HELP_TEXT, parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard()
+                add_bot_footer(HELP_TEXT), parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard()
+            )
+
+        elif action == "search":
+            await query.message.reply_text(
+                "🔎 اسم فیلم را بفرست تا جست‌وجو کنم.",
+                reply_markup=navigation_keyboard(),
             )
 
         elif action == "random":
@@ -1738,36 +1831,67 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.message.reply_text("⚠️ Movie service is temporarily unavailable. Please try again shortly.")
 
 
-async def _show_paginated_list(query, context: ContextTypes.DEFAULT_TYPE, telegram_id: int) -> None:
+def saved_items_keyboard(
+    items: list[sqlite3.Row], page: int, total_pages: int, list_type: str
+) -> InlineKeyboardMarkup:
+    rows = []
+    for item in items:
+        title = str(item["title"])
+        label = f"🎬 {title[:48]}" + ("…" if len(title) > 48 else "")
+        rows.append([InlineKeyboardButton(label, callback_data=f"view:{int(item['movie_id'])}")])
+
+    navigation = []
+    if page > 0:
+        navigation.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"page:{list_type}:{page - 1}"))
+    navigation.append(InlineKeyboardButton(f"صفحه {page + 1}/{total_pages}", callback_data="noop"))
+    if page < total_pages - 1:
+        navigation.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"page:{list_type}:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _render_paginated_list(
+    message, context: ContextTypes.DEFAULT_TYPE, telegram_id: int
+) -> None:
+    """Render saved titles as tappable buttons rather than a plain text list."""
     db: Database = context.bot_data["db"]
     list_type = context.user_data.get("list_type", "favorites")
-    page = context.user_data.get("list_page", 0)
+    page = max(0, int(context.user_data.get("list_page", 0)))
 
     if list_type == "favorites":
         total = db.count_favorites(telegram_id)
         items = db.list_favorites(telegram_id, limit=PAGE_SIZE, offset=page * PAGE_SIZE)
-        header = "❤️ <b>Your Favorites:</b>"
+        header = "❤️ <b>فیلم‌های موردعلاقه تو</b>"
+        empty_text = "هنوز فیلمی به علاقه‌مندی‌ها اضافه نکردی."
     else:
         total = db.count_watchlist(telegram_id)
         items = db.list_watchlist(telegram_id, limit=PAGE_SIZE, offset=page * PAGE_SIZE)
-        header = "📋 <b>Your Watchlist:</b>"
+        header = "📌 <b>واچ‌لیست تو</b>"
+        empty_text = "واچ‌لیستت فعلاً خالیه."
 
     total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
-
     if not items:
-        await query.message.reply_text(
-            f"{'❤️' if list_type == 'favorites' else '📋'} Your {list_type} is empty.",
+        await message.reply_text(
+            add_bot_footer(empty_text),
+            parse_mode=ParseMode.HTML,
             reply_markup=back_to_menu_keyboard(),
         )
         return
 
-    lines = [f"• {row['title']}" for row in items]
-    await query.message.reply_text(
-        f"{header}\n\n" + "\n".join(lines),
+    await message.reply_text(
+        add_bot_footer(f"{header}\nبرای باز کردن جزئیات، روی اسم فیلم بزن:"),
         parse_mode=ParseMode.HTML,
-        reply_markup=list_pagination_keyboard(page, total_pages, list_type),
+        reply_markup=saved_items_keyboard(items, page, total_pages, list_type),
     )
 
+
+async def _show_paginated_list(query, context: ContextTypes.DEFAULT_TYPE, telegram_id: int) -> None:
+    await _render_paginated_list(query.message, context, telegram_id)
+
+
+# --- Favorite / Watchlist / Rating handlers ---
 
 # --- Favorite / Watchlist / Rating handlers ---
 
@@ -2200,6 +2324,11 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
         return
 
+    # Handle persistent bottom navigation before treating text as a movie title.
+    if query_text in NAVIGATION_ACTIONS:
+        await on_navigation_button(update, context)
+        return
+
     # Handle person search
     if context.user_data.get("awaiting_person_search"):
         context.user_data["awaiting_person_search"] = False
@@ -2328,7 +2457,7 @@ async def on_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     id=str(movie["id"]),
                     title=f"{title} ({year})",
                     input_message_content=InputTextMessageContent(
-                        message_text=f"🎬 <b>{_e(title)}</b> ({year})\n⭐ {movie.get('vote_average', 0):.1f}/10\n\n{_e(overview)}",
+                        message_text=add_bot_footer(f"🎬 <b>{_e(title)}</b> ({year})\n⭐ {movie.get('vote_average', 0):.1f}/10\n\n{_e(overview)}"),
                         parse_mode=ParseMode.HTML,
                     ),
                     description=overview,
@@ -2356,7 +2485,7 @@ async def on_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 id=str(movie["id"]),
                 title=f"{title} ({year})",
                 input_message_content=InputTextMessageContent(
-                    message_text=f"🎬 <b>{_e(title)}</b> ({year})\n⭐ {movie.get('vote_average', 0):.1f}/10\n\n{_e(overview)}",
+                    message_text=add_bot_footer(f"🎬 <b>{_e(title)}</b> ({year})\n⭐ {movie.get('vote_average', 0):.1f}/10\n\n{_e(overview)}"),
                     parse_mode=ParseMode.HTML,
                 ),
                 description=overview,
@@ -2423,6 +2552,20 @@ async def daily_recommendation_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 # 12. APPLICATION BOOTSTRAP
 # =========================================================================
 
+async def post_init(application: Application) -> None:
+    """Resolve the public Telegram username so posts can link back to the bot."""
+    global BOT_USERNAME
+    try:
+        me = await application.bot.get_me()
+        BOT_USERNAME = me.username or ""
+        if BOT_USERNAME:
+            log.info("Bot identity ready: @%s", BOT_USERNAME)
+        else:
+            log.warning("Bot has no public username; post footer will be omitted.")
+    except Exception:
+        log.exception("Could not resolve bot username; post footer will be omitted.")
+
+
 def build_application(config: Config) -> Application:
     application = (
         Application.builder()
@@ -2435,6 +2578,7 @@ def build_application(config: Config) -> Application:
         .get_updates_read_timeout(30)
         .get_updates_write_timeout(30)
         .get_updates_pool_timeout(30)
+        .post_init(post_init)
         .build()
     )
 
