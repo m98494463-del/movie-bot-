@@ -1843,6 +1843,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     tmdb: TMDbClient = context.bot_data["tmdb"]
     db: Database = context.bot_data["db"]
     telegram_id = query.from_user.id
+    family_mode = bool(db.get_user_settings(telegram_id)["family_mode"])
 
     try:
         if action == "home":
@@ -1858,7 +1859,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "hidden_gem":
-            movie = await asyncio.to_thread(tmdb.get_hidden_gem)
+            movie = await asyncio.to_thread(tmdb.get_hidden_gem, family_mode)
             if movie is None:
                 await query.message.reply_text("💎 فعلاً جواهر پنهانی پیدا نکردم؛ دوباره امتحان کن.", reply_markup=back_to_menu_keyboard())
                 return
@@ -1877,14 +1878,14 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "random":
-            movie = await asyncio.to_thread(tmdb.get_random_movie)
+            movie = await asyncio.to_thread(tmdb.get_random_movie, family_mode)
             if movie is None:
                 await query.message.reply_text("😕 Couldn't find a movie right now, try again.")
                 return
             await _send_movie(query, context, movie, telegram_id)
 
         elif action == "tv":
-            show = await asyncio.to_thread(tmdb.get_random_tv)
+            show = await asyncio.to_thread(tmdb.get_random_tv, family_mode)
             if show is None:
                 await query.message.reply_text("😕 سریالی پیدا نشد، دوباره امتحان کن.")
                 return
@@ -1893,12 +1894,33 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "anime":
-            anime = await asyncio.to_thread(tmdb.get_random_anime)
-            if anime is None:
-                await query.message.reply_text("😕 انیمه‌ای پیدا نشد، دوباره امتحان کن.")
+            await query.message.reply_text(
+                "🎌 <b>دنیای انیمه</b>\nژانر مورد علاقه‌ات را انتخاب کن؛ این بخش روی سریال‌های انیمه‌ای ژاپنی تمرکز دارد:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=anime_genres_keyboard(),
+            )
+
+        elif action == "quiz":
+            pool = await asyncio.to_thread(tmdb.get_popular, random.randint(1, 10))
+            if family_mode:
+                pool = await asyncio.to_thread(tmdb.filter_family_movies, pool)
+            pool = [item for item in pool if item.get("id") and item.get("title") and item.get("overview")]
+            if len(pool) < 4:
+                await query.message.reply_text("برای این فیلتر سؤال کافی پیدا نشد؛ حالت خانوادگی را بررسی یا دوباره امتحان کن.")
                 return
-            await _send_tv_or_anime(
-                query, context, anime, "anime", refresh_action="anime", refresh_label="🔄 انیمه دیگر"
+            options = random.sample(pool, 4)
+            correct = random.choice(options)
+            random.shuffle(options)
+            overview = _e(correct.get("overview", ""))
+            if len(overview) > 700:
+                overview = overview[:697] + "..."
+            year = (correct.get("release_date") or "----")[:4]
+            await query.message.reply_text(
+                f"🎯 <b>چالش سینمایی</b>\nاز روی خلاصه داستان حدس بزن اسم فیلم چیست.\n\n"
+                f"🧩 <b>خلاصه:</b> {overview}\n\n📅 سال انتشار: {year}\n"
+                "یکی از گزینه‌ها را انتخاب کن:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=quiz_keyboard(correct["id"], options),
             )
 
         elif action == "genres":
@@ -1909,8 +1931,10 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         elif action == "trending":
             movies = (await asyncio.to_thread(tmdb.get_trending, "movie", "week"))[:8]
+            if family_mode:
+                movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
             if not movies:
-                await query.message.reply_text("😕 No trending movies found right now.")
+                await query.message.reply_text("برای این فیلتر فیلم ترندِ دارای رده‌بندی خانوادگی پیدا نشد.")
                 return
             await query.message.reply_text(
                 add_bot_footer("🔥 <b>ترندهای این هفته</b>"),
@@ -1920,8 +1944,10 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         elif action == "top_rated":
             movies = (await asyncio.to_thread(tmdb.get_top_rated))[:8]
+            if family_mode:
+                movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
             if not movies:
-                await query.message.reply_text("😕 No top rated movies found right now.")
+                await query.message.reply_text("فیلم برتر با رده‌بندی خانوادگی پیدا نشد.")
                 return
             await query.message.reply_text(
                 add_bot_footer("⭐ <b>برترین فیلم‌ها</b>"),
@@ -1931,8 +1957,10 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         elif action == "now_playing":
             movies = (await asyncio.to_thread(tmdb.get_now_playing))[:8]
+            if family_mode:
+                movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
             if not movies:
-                await query.message.reply_text("😕 No now playing movies found.")
+                await query.message.reply_text("فیلم خانوادگیِ در حال اکران پیدا نشد.")
                 return
             await query.message.reply_text(
                 add_bot_footer("🆕 <b>اکران‌شده‌ها</b>"),
@@ -1942,8 +1970,10 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         elif action == "upcoming":
             movies = (await asyncio.to_thread(tmdb.get_upcoming))[:8]
+            if family_mode:
+                movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
             if not movies:
-                await query.message.reply_text("😕 No upcoming movies found.")
+                await query.message.reply_text("فیلم خانوادگیِ به‌زودی با رده‌بندی مشخص پیدا نشد.")
                 return
             await query.message.reply_text(
                 add_bot_footer("📅 <b>فیلم‌های به‌زودی</b>"),
@@ -2812,7 +2842,7 @@ async def daily_recommendation_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if not users:
         return
 
-    movie = await asyncio.to_thread(tmdb.get_random_movie)
+    movie = await asyncio.to_thread(tmdb.get_random_movie, family_mode)
     if movie is None:
         return
 
