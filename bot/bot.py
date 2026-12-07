@@ -88,7 +88,7 @@ def add_bot_footer(text: str) -> str:
     if not BOT_USERNAME:
         return text
     username = html.escape(BOT_USERNAME, quote=True)
-    return f'{text.rstrip()}\\n\\n<a href="https://t.me/{username}">@{username}</a>'
+    return f'{text.rstrip()}\n\n<a href="https://t.me/{username}">@{username}</a>'
 
 
 @dataclass(frozen=True)
