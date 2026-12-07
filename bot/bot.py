@@ -561,7 +561,7 @@ class TMDbClient:
                 if use_cache:
                     self._cache.set(data, path, sorted(params.items()))
                 return data
-            except requests.RequestException as exc:
+            except (requests.RequestException, ValueError) as exc:
                 last_error = exc
                 log.warning("TMDb request failed (attempt %s): %s", attempt, exc)
         raise TMDbError(f"TMDb request to {path} failed after retries") from last_error
@@ -648,31 +648,15 @@ class TMDbClient:
     def get_movie_reviews(self, movie_id: int) -> list[dict[str, Any]]:
         """Try English, unfiltered, and Persian; TMDb reviews are often not fa-IR."""
         path = f"/movie/{movie_id}/reviews"
-        last_error: Optional[TMDbError] = None
-        successful_response = False
-
         for language in ("en-US", None, "fa-IR"):
-            try:
-                payload = self._get(
-                    path,
-                    params={"page": 1, "language": language},
-                    use_cache=True,
-                )
-                successful_response = True
-                reviews = payload.get("results") or []
-                if reviews:
-                    return reviews
-            except TMDbError as exc:
-                last_error = exc
-                log.warning(
-                    "Reviews lookup failed for movie=%s language=%s: %s",
-                    movie_id,
-                    language or "unfiltered",
-                    exc,
-                )
-
-        if not successful_response and last_error is not None:
-            raise last_error
+            payload = self._get(
+                path,
+                params={"page": 1, "language": language},
+                use_cache=True,
+            )
+            reviews = payload.get("results") or []
+            if reviews:
+                return reviews
         return []
 
     # --- TV ---
@@ -1192,11 +1176,11 @@ def movie_actions_keyboard(
         InlineKeyboardButton("📝 نقدها", callback_data=f"reviews:{movie_id}"),
         InlineKeyboardButton("🧩 مشابه‌ها", callback_data=f"similar:{movie_id}"),
     ]
+    rows = [first_row]
     if trailer_url:
-        first_row.append(InlineKeyboardButton("🎬 تریلر", url=trailer_url))
+        rows.append([InlineKeyboardButton("🎬 تماشای تریلر", url=trailer_url)])
 
-    return InlineKeyboardMarkup([
-        first_row,
+    rows.extend([
         [
             InlineKeyboardButton(fav_label, callback_data=f"fav:{movie_id}"),
             InlineKeyboardButton(wl_label, callback_data=wl_data),
@@ -1211,6 +1195,7 @@ def movie_actions_keyboard(
         ],
         [InlineKeyboardButton(refresh_label, callback_data=refresh_callback)],
     ])
+    return InlineKeyboardMarkup(rows)
 
 def tv_actions_keyboard(
     tv_id: int,
@@ -1500,14 +1485,14 @@ async def _send_movie(
     db: Database = context.bot_data["db"]
 
     try:
-        details = tmdb.get_movie_details(movie["id"])
+        details = await asyncio.to_thread(tmdb.get_movie_details, movie["id"])
     except TMDbError as exc:
         log.error("Failed to fetch movie details for id=%s: %s", movie.get("id"), exc)
         details = movie
 
     # Fetch providers (best-effort — a failure here shouldn't block the card)
     try:
-        providers = tmdb.get_movie_providers(movie["id"])
+        providers = await asyncio.to_thread(tmdb.get_movie_providers, movie["id"])
     except TMDbError:
         providers = None
 
@@ -1558,7 +1543,7 @@ async def _send_tv_or_anime(
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
     try:
-        details = tmdb.get_tv_details(item["id"]) if media_type == "tv" else item
+        details = await asyncio.to_thread(tmdb.get_tv_details, item["id"]) if media_type == "tv" else item
     except TMDbError as exc:
         log.error("Failed to fetch TV details for id=%s: %s", item.get("id"), exc)
         details = item
@@ -1647,7 +1632,7 @@ async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYP
                 reply_markup=navigation_keyboard(),
             )
         elif action == "trending":
-            movies = tmdb.get_trending("movie", "week")[:8]
+            movies = (await asyncio.to_thread(tmdb.get_trending, "movie", "week"))[:8]
             if not movies:
                 await message.reply_text("فعلاً فیلم ترندی پیدا نشد.")
                 return
@@ -1687,7 +1672,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "hidden_gem":
-            movie = tmdb.get_hidden_gem()
+            movie = await asyncio.to_thread(tmdb.get_hidden_gem)
             if movie is None:
                 await query.message.reply_text("💎 فعلاً جواهر پنهانی پیدا نکردم؛ دوباره امتحان کن.", reply_markup=back_to_menu_keyboard())
                 return
@@ -1706,14 +1691,14 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "random":
-            movie = tmdb.get_random_movie()
+            movie = await asyncio.to_thread(tmdb.get_random_movie)
             if movie is None:
                 await query.message.reply_text("😕 Couldn't find a movie right now, try again.")
                 return
             await _send_movie(query, context, movie, telegram_id)
 
         elif action == "tv":
-            show = tmdb.get_random_tv()
+            show = await asyncio.to_thread(tmdb.get_random_tv)
             if show is None:
                 await query.message.reply_text("😕 سریالی پیدا نشد، دوباره امتحان کن.")
                 return
@@ -1722,7 +1707,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "anime":
-            anime = tmdb.get_random_anime()
+            anime = await asyncio.to_thread(tmdb.get_random_anime)
             if anime is None:
                 await query.message.reply_text("😕 انیمه‌ای پیدا نشد، دوباره امتحان کن.")
                 return
@@ -1737,7 +1722,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await query.message.reply_text("🎬 یک مجموعه انتخاب کن:", reply_markup=collections_keyboard())
 
         elif action == "trending":
-            movies = tmdb.get_trending("movie", "week")[:8]
+            movies = (await asyncio.to_thread(tmdb.get_trending, "movie", "week"))[:8]
             if not movies:
                 await query.message.reply_text("😕 No trending movies found right now.")
                 return
@@ -1748,7 +1733,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "top_rated":
-            movies = tmdb.get_top_rated()[:8]
+            movies = (await asyncio.to_thread(tmdb.get_top_rated))[:8]
             if not movies:
                 await query.message.reply_text("😕 No top rated movies found right now.")
                 return
@@ -1759,7 +1744,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "now_playing":
-            movies = tmdb.get_now_playing()[:8]
+            movies = (await asyncio.to_thread(tmdb.get_now_playing))[:8]
             if not movies:
                 await query.message.reply_text("😕 No now playing movies found.")
                 return
@@ -1770,7 +1755,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "upcoming":
-            movies = tmdb.get_upcoming()[:8]
+            movies = (await asyncio.to_thread(tmdb.get_upcoming))[:8]
             if not movies:
                 await query.message.reply_text("😕 No upcoming movies found.")
                 return
@@ -1923,48 +1908,105 @@ async def _show_paginated_list(query, context: ContextTypes.DEFAULT_TYPE, telegr
 
 # --- Favorite / Watchlist / Rating handlers ---
 
+
+def _title_from_movie_message(message, movie_id: int) -> str:
+    """Get the visible card title without making an extra TMDb request."""
+    raw = (getattr(message, "caption", None) or getattr(message, "text", None) or "")
+    first_line = raw.splitlines()[0].strip() if raw else ""
+    for prefix in ("🎬 ", "📺 ", "🎌 "):
+        if first_line.startswith(prefix):
+            first_line = first_line[len(prefix):]
+            break
+    if first_line.endswith(")") and " (" in first_line:
+        maybe_year = first_line.rsplit(" (", 1)[1][:-1]
+        if len(maybe_year) == 4 and maybe_year.isdigit():
+            first_line = first_line.rsplit(" (", 1)[0]
+    return first_line or f"Movie #{movie_id}"
+
+
+async def _refresh_movie_action_keyboard(query, db: Database, movie_id: int) -> None:
+    """Reflect favorite/watchlist/rating state on the original movie card."""
+    message = query.message
+    markup = getattr(message, "reply_markup", None)
+    if markup is None:
+        return
+
+    user_id = query.from_user.id
+    is_favorite = db.is_favorite(user_id, movie_id)
+    is_watchlist = db.is_watchlist(user_id, movie_id)
+    rating = db.get_rating(user_id, movie_id)
+
+    updated_rows = []
+    for row in markup.inline_keyboard:
+        updated_row = []
+        for button in row:
+            data = button.callback_data
+            if data in (f"fav:{movie_id}", f"unfav:{movie_id}"):
+                updated_row.append(InlineKeyboardButton(
+                    "💔 حذف از علاقه‌مندی" if is_favorite else "❤️ ذخیره",
+                    callback_data=f"unfav:{movie_id}" if is_favorite else f"fav:{movie_id}",
+                ))
+            elif data in (f"wl:{movie_id}", f"unwl:{movie_id}"):
+                updated_row.append(InlineKeyboardButton(
+                    "➖ حذف از واچ‌لیست" if is_watchlist else "📌 بعداً می‌بینم",
+                    callback_data=f"unwl:{movie_id}" if is_watchlist else f"wl:{movie_id}",
+                ))
+            elif data == f"ratemenu:{movie_id}":
+                updated_row.append(InlineKeyboardButton(
+                    f"⭐ امتیاز شما: {rating}/10" if rating else "⭐ امتیاز بده",
+                    callback_data=f"ratemenu:{movie_id}",
+                ))
+            else:
+                updated_row.append(button)
+        updated_rows.append(updated_row)
+
+    try:
+        await query.edit_message_reply_markup(
+            reply_markup=InlineKeyboardMarkup(updated_rows)
+        )
+    except Exception as exc:
+        # A stale/deleted card should not break the user's save action.
+        log.warning("Could not refresh movie-card buttons for movie=%s: %s", movie_id, exc)
+
+
 async def on_favorite_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     db: Database = context.bot_data["db"]
-    tmdb: TMDbClient = context.bot_data["tmdb"]
     telegram_id = query.from_user.id
-
     action, movie_id_str = query.data.split(":", 1)
     movie_id = int(movie_id_str)
 
+    await query.answer()
     if action == "fav":
-        try:
-            details = tmdb.get_movie_details(movie_id)
-            title = details.get("title", "Unknown")
-        except TMDbError:
-            title = "Unknown"
+        title = _title_from_movie_message(query.message, movie_id)
         added = db.add_favorite(telegram_id, movie_id, title)
-        await query.answer("به علاقه‌مندی‌ها اضافه شد ❤️" if added else "از قبل ذخیره شده بود", show_alert=False)
-    elif action == "unfav":
+        notice = "به علاقه‌مندی‌ها اضافه شد ❤️" if added else "این فیلم از قبل ذخیره شده بود."
+    else:
         db.remove_favorite(telegram_id, movie_id)
-        await query.answer("از علاقه‌مندی‌ها حذف شد 💔", show_alert=False)
+        notice = "از علاقه‌مندی‌ها حذف شد 💔"
+
+    await _refresh_movie_action_keyboard(query, db, movie_id)
+    await query.message.reply_text(notice, reply_markup=navigation_keyboard())
 
 
 async def on_watchlist_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     db: Database = context.bot_data["db"]
-    tmdb: TMDbClient = context.bot_data["tmdb"]
     telegram_id = query.from_user.id
-
     action, movie_id_str = query.data.split(":", 1)
     movie_id = int(movie_id_str)
 
+    await query.answer()
     if action == "wl":
-        try:
-            details = tmdb.get_movie_details(movie_id)
-            title = details.get("title", "Unknown")
-        except TMDbError:
-            title = "Unknown"
+        title = _title_from_movie_message(query.message, movie_id)
         added = db.add_watchlist(telegram_id, movie_id, title)
-        await query.answer("به واچ‌لیست اضافه شد 📌" if added else "از قبل در واچ‌لیست بود", show_alert=False)
-    elif action == "unwl":
+        notice = "به واچ‌لیست اضافه شد 📌" if added else "این فیلم از قبل در واچ‌لیست بود."
+    else:
         db.remove_watchlist(telegram_id, movie_id)
-        await query.answer("از واچ‌لیست حذف شد", show_alert=False)
+        notice = "از واچ‌لیست حذف شد."
+
+    await _refresh_movie_action_keyboard(query, db, movie_id)
+    await query.message.reply_text(notice, reply_markup=navigation_keyboard())
 
 
 async def on_rating_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1988,6 +2030,7 @@ async def on_rating_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     db.add_rating(telegram_id, movie_id, rating)
     await query.answer(f"امتیاز {rating}/10 ثبت شد ⭐", show_alert=False)
+    await _refresh_movie_action_keyboard(query, db, movie_id)
     await query.message.reply_text(
         f"✅ امتیاز {rating}/10 ثبت شد.",
         reply_markup=back_to_menu_keyboard(),
@@ -2055,8 +2098,8 @@ async def on_reviews_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     try:
         # requests is synchronous; keep network access off Telegram's event loop.
         reviews = await asyncio.to_thread(tmdb.get_movie_reviews, movie_id)
-    except TMDbError as exc:
-        log.error("Failed to fetch reviews for movie=%s: %s", movie_id, exc)
+    except Exception as exc:
+        log.exception("Failed to fetch reviews for movie=%s: %s", movie_id, exc)
         await progress.edit_text(
             "⚠️ دریافت نقدها از TMDb با خطا روبه‌رو شد. کمی بعد دوباره امتحان کن.",
             reply_markup=InlineKeyboardMarkup([
@@ -2105,7 +2148,7 @@ async def on_genre_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     telegram_id = query.from_user.id
 
     try:
-        movie = tmdb.get_random_by_genre(genre_id)
+        movie = await asyncio.to_thread(tmdb.get_random_by_genre, genre_id)
     except TMDbError as exc:
         log.error("TMDb genre discover failed for genre=%s: %s", genre_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2129,7 +2172,7 @@ async def on_mood_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     tmdb: TMDbClient = context.bot_data["tmdb"]
     try:
-        movie = tmdb.get_random_by_mood(mood["genres"], mood["rating"])
+        movie = await asyncio.to_thread(tmdb.get_random_by_mood, mood["genres"], mood["rating"])
     except TMDbError as exc:
         log.error("Mood discovery failed for mood=%s: %s", mood_key, exc)
         await query.message.reply_text("⚠️ سرویس فیلم موقتاً در دسترس نیست. کمی بعد دوباره امتحان کن.")
@@ -2159,9 +2202,9 @@ async def on_collection_button(update: Update, context: ContextTypes.DEFAULT_TYP
 
     try:
         if kind == "company":
-            movie = tmdb.get_random_by_company(collection_id)
+            movie = await asyncio.to_thread(tmdb.get_random_by_company, collection_id)
         else:
-            movie = tmdb.get_random_by_crew(collection_id)
+            movie = await asyncio.to_thread(tmdb.get_random_by_crew, collection_id)
     except TMDbError as exc:
         log.error("TMDb collection discover failed for %s=%s: %s", kind, collection_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2182,7 +2225,7 @@ async def on_view_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     telegram_id = query.from_user.id
 
     try:
-        movie = tmdb.get_movie_details(movie_id)
+        movie = await asyncio.to_thread(tmdb.get_movie_details, movie_id)
     except TMDbError as exc:
         log.error("Failed to fetch movie details for view id=%s: %s", movie_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2198,7 +2241,7 @@ async def on_view_tv_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
     try:
-        show = tmdb.get_tv_details(tv_id)
+        show = await asyncio.to_thread(tmdb.get_tv_details, tv_id)
     except TMDbError as exc:
         log.error("Failed to fetch TV details for id=%s: %s", tv_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2214,7 +2257,7 @@ async def on_person_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
     try:
-        person = tmdb.get_person_details(person_id)
+        person = await asyncio.to_thread(tmdb.get_person_details, person_id)
     except TMDbError as exc:
         log.error("Failed to fetch person details for id=%s: %s", person_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2240,7 +2283,7 @@ async def on_seasons_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
     try:
-        show = tmdb.get_tv_details(tv_id)
+        show = await asyncio.to_thread(tmdb.get_tv_details, tv_id)
     except TMDbError as exc:
         log.error("Failed to fetch TV seasons for id=%s: %s", tv_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2267,8 +2310,8 @@ async def on_season_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
     try:
-        show = tmdb.get_tv_details(tv_id)
-        season = tmdb.get_tv_season(tv_id, season_num)
+        show = await asyncio.to_thread(tmdb.get_tv_details, tv_id)
+        season = await asyncio.to_thread(tmdb.get_tv_season, tv_id, season_num)
     except TMDbError as exc:
         log.error("Failed to fetch season %s for tv=%s: %s", season_num, tv_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2384,7 +2427,7 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if context.user_data.get("awaiting_person_search"):
         context.user_data["awaiting_person_search"] = False
         try:
-            data = tmdb.search_person(query_text)
+            data = await asyncio.to_thread(tmdb.search_person, query_text)
         except TMDbError as exc:
             log.error("Person search failed for '%s': %s", query_text, exc)
             await update.message.reply_text("⚠️ Search is temporarily unavailable.")
@@ -2409,7 +2452,7 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     allow_adult = not user_settings["adult_filter"] if user_settings else False
 
     try:
-        data = tmdb.search_movies(query_text, include_adult=allow_adult)
+        data = await asyncio.to_thread(tmdb.search_movies, query_text, include_adult=allow_adult)
     except TMDbError as exc:
         log.error("TMDb search failed for query='%s': %s", query_text, exc)
         await update.message.reply_text("⚠️ Search is temporarily unavailable. Please try again shortly.")
@@ -2458,7 +2501,7 @@ async def on_search_page_button(update: Update, context: ContextTypes.DEFAULT_TY
     allow_adult = not user_settings["adult_filter"] if user_settings else False
 
     try:
-        data = tmdb.search_movies(query_text, page=page, include_adult=allow_adult)
+        data = await asyncio.to_thread(tmdb.search_movies, query_text, page=page, include_adult=allow_adult)
     except TMDbError as exc:
         log.error("TMDb search page failed: %s", exc)
         await query.message.reply_text("⚠️ Search is temporarily unavailable.")
@@ -2494,7 +2537,7 @@ async def on_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if raw_query.startswith("id") and raw_query[2:].isdigit():
         movie_id = int(raw_query[2:])
         try:
-            movie = tmdb.get_movie_details(movie_id)
+            movie = await asyncio.to_thread(tmdb.get_movie_details, movie_id)
         except TMDbError:
             movie = None
         if movie:
@@ -2519,7 +2562,7 @@ async def on_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     try:
-        data = tmdb.search_movies(raw_query)
+        data = await asyncio.to_thread(tmdb.search_movies, raw_query)
         results = data.get("results", [])[:10]
     except TMDbError:
         return
@@ -2551,6 +2594,23 @@ async def on_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.error("Unhandled exception while processing update: %s", context.error, exc_info=context.error)
+    if isinstance(update, Update):
+        callback = update.callback_query
+        if callback is not None:
+            try:
+                await callback.answer("این عملیات با خطا روبه‌رو شد.", show_alert=True)
+            except Exception:
+                # The callback may already have been acknowledged by its handler.
+                pass
+        message = update.effective_message
+        if message is not None:
+            try:
+                await message.reply_text(
+                    "⚠️ متأسفانه این بخش با خطا روبه‌رو شد. دوباره امتحان کن.",
+                    reply_markup=navigation_keyboard(),
+                )
+            except Exception:
+                log.exception("Could not send user-facing error message.")
 
 
 # =========================================================================
@@ -2566,12 +2626,12 @@ async def daily_recommendation_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if not users:
         return
 
-    movie = tmdb.get_random_movie()
+    movie = await asyncio.to_thread(tmdb.get_random_movie)
     if movie is None:
         return
 
     try:
-        details = tmdb.get_movie_details(movie["id"])
+        details = await asyncio.to_thread(tmdb.get_movie_details, movie["id"])
     except TMDbError:
         details = movie
 
