@@ -78,7 +78,7 @@ LOGS_DIR.mkdir(exist_ok=True)
 DB_PATH = DATA_DIR / "movie_bot.db"
 LOG_PATH = LOGS_DIR / "bot.log"
 
-__version__ = "4.1.0"
+__version__ = "4.3.0"
 
 BOT_USERNAME = ""
 
@@ -255,6 +255,7 @@ class Database:
                     language             TEXT DEFAULT 'fa',
                     daily_recommendation INTEGER DEFAULT 0,
                     adult_filter         INTEGER DEFAULT 1,
+                    family_mode          INTEGER DEFAULT 0,
                     FOREIGN KEY (telegram_id) REFERENCES users(telegram_id)
                 )
                 """
@@ -262,12 +263,14 @@ class Database:
             # user_settings already exists on the live deployment without
             # this column — CREATE TABLE IF NOT EXISTS above won't add it
             # to an existing table, so migrate it in explicitly.
-            try:
-                conn.execute(
-                    "ALTER TABLE user_settings ADD COLUMN adult_filter INTEGER DEFAULT 1"
-                )
-            except sqlite3.OperationalError:
-                pass  # column already exists
+            for migration in (
+                "ALTER TABLE user_settings ADD COLUMN adult_filter INTEGER DEFAULT 1",
+                "ALTER TABLE user_settings ADD COLUMN family_mode INTEGER DEFAULT 0",
+            ):
+                try:
+                    conn.execute(migration)
+                except sqlite3.OperationalError:
+                    pass  # column already exists
 
     def upsert_user(self, telegram_id: int, username: Optional[str]) -> None:
         with self._connect() as conn:
@@ -450,13 +453,13 @@ class Database:
                 (telegram_id,),
             )
             row = conn.execute(
-                "SELECT language, daily_recommendation, adult_filter FROM user_settings WHERE telegram_id = ?",
+                "SELECT language, daily_recommendation, adult_filter, family_mode FROM user_settings WHERE telegram_id = ?",
                 (telegram_id,),
             ).fetchone()
             return row
 
     def update_user_settings(self, telegram_id: int, **kwargs) -> None:
-        allowed = {"language", "daily_recommendation", "adult_filter"}
+        allowed = {"language", "daily_recommendation", "adult_filter", "family_mode"}
         updates = {k: v for k, v in kwargs.items() if k in allowed}
         if not updates:
             return
@@ -591,39 +594,40 @@ class TMDbClient:
     def get_popular(self, page: int = 1) -> list[dict[str, Any]]:
         return self._get("/movie/popular", params={"page": page}).get("results", [])
 
-    def get_random_movie(self) -> Optional[dict[str, Any]]:
+    def get_random_movie(self, family_mode: bool = False) -> Optional[dict[str, Any]]:
+        if family_mode:
+            return self._discover_random(**{
+                "certification_country": "DE", "certification.lte": "6",
+                "include_adult": "false", "vote_count.gte": "20",
+            })
         page = random.randint(1, 20)
         results = self._get("/movie/popular", params={"page": page}).get("results", [])
         return random.choice(results) if results else None
 
-    def get_random_by_mood(self, genre_ids: str, min_rating: float = 6.5) -> Optional[dict[str, Any]]:
+    def get_random_by_mood(
+        self, genre_ids: str, min_rating: float = 6.5, family_mode: bool = False
+    ) -> Optional[dict[str, Any]]:
         """Pick a well-rated movie matching a curated mood/genre combination."""
-        page = random.randint(1, 5)
-        results = self._get(
-            "/discover/movie",
-            params={
-                "with_genres": genre_ids,
-                "vote_average.gte": min_rating,
-                "vote_count.gte": 150,
-                "sort_by": "popularity.desc",
-                "page": page,
-            },
-        ).get("results", [])
+        params = {
+            "with_genres": genre_ids, "vote_average.gte": min_rating,
+            "vote_count.gte": 150, "sort_by": "popularity.desc",
+            "page": random.randint(1, 5),
+        }
+        if family_mode:
+            params.update({"certification_country": "DE", "certification.lte": "6", "include_adult": "false"})
+        results = self._get("/discover/movie", params=params).get("results", [])
         return random.choice(results) if results else None
 
-    def get_hidden_gem(self) -> Optional[dict[str, Any]]:
+    def get_hidden_gem(self, family_mode: bool = False) -> Optional[dict[str, Any]]:
         """Find a strong-rated, less-mainstream title using TMDb vote statistics."""
-        page = random.randint(1, 5)
-        results = self._get(
-            "/discover/movie",
-            params={
-                "vote_average.gte": 7.0,
-                "vote_count.gte": 80,
-                "vote_count.lte": 1500,
-                "sort_by": "vote_average.desc",
-                "page": page,
-            },
-        ).get("results", [])
+        params = {
+            "vote_average.gte": 7.0, "vote_count.gte": 80,
+            "vote_count.lte": 1500, "sort_by": "vote_average.desc",
+            "page": random.randint(1, 5),
+        }
+        if family_mode:
+            params.update({"certification_country": "DE", "certification.lte": "6", "include_adult": "false"})
+        results = self._get("/discover/movie", params=params).get("results", [])
         return random.choice(results) if results else None
 
     def search_movies(self, query: str, page: int = 1, include_adult: bool = False) -> dict[str, Any]:
@@ -631,6 +635,40 @@ class TMDbClient:
             "/search/movie",
             params={"query": query, "page": page, "include_adult": str(include_adult).lower()},
         )
+
+    def filter_family_movies(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Keep only titles with an explicit G/PG (US), FSK 0/6 (DE), or U/PG (GB) rating."""
+        safe: list[dict[str, Any]] = []
+        for item in results[:30]:
+            movie_id = item.get("id")
+            if not movie_id:
+                continue
+            try:
+                details = self._get(
+                    f"/movie/{movie_id}", params={"append_to_response": "release_dates"}
+                )
+            except TMDbError:
+                continue
+            if _has_family_movie_rating(details.get("release_dates", {}).get("results", [])):
+                safe.append(item)
+        return safe
+
+    def filter_family_tv(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Keep TV titles with an explicit child/family rating; unknown ratings are excluded."""
+        safe: list[dict[str, Any]] = []
+        for item in results[:30]:
+            tv_id = item.get("id")
+            if not tv_id:
+                continue
+            try:
+                details = self._get(
+                    f"/tv/{tv_id}", params={"append_to_response": "content_ratings"}
+                )
+            except TMDbError:
+                continue
+            if _has_family_tv_rating(details.get("content_ratings", {}).get("results", [])):
+                safe.append(item)
+        return safe
 
     def get_movie_details(self, movie_id: int) -> dict[str, Any]:
         details = self._get(f"/movie/{movie_id}", params={"append_to_response": "videos,credits,keywords,release_dates,external_ids"})
@@ -669,13 +707,34 @@ class TMDbClient:
     def get_tv_on_the_air(self) -> list[dict[str, Any]]:
         return self._get("/tv/on_the_air").get("results", [])
 
-    def get_random_tv(self) -> Optional[dict[str, Any]]:
+    def get_random_tv(self, family_mode: bool = False) -> Optional[dict[str, Any]]:
         page = random.randint(1, 20)
         results = self._get("/tv/popular", params={"page": page}).get("results", [])
+        if family_mode:
+            results = self.filter_family_tv(results)
+        return random.choice(results) if results else None
+
+    def get_random_tv_by_genre(
+        self, genre_id: str, family_mode: bool = False
+    ) -> Optional[dict[str, Any]]:
+        results = self._get(
+            "/discover/tv",
+            params={
+                "with_genres": genre_id,
+                "sort_by": "popularity.desc",
+                "vote_count.gte": 20,
+                "page": random.randint(1, 10),
+            },
+        ).get("results", [])
+        if family_mode:
+            results = self.filter_family_tv(results)
         return random.choice(results) if results else None
 
     def get_tv_details(self, tv_id: int) -> dict[str, Any]:
-        details = self._get(f"/tv/{tv_id}", params={"append_to_response": "videos,credits,external_ids"})
+        details = self._get(
+            f"/tv/{tv_id}",
+            params={"append_to_response": "videos,credits,external_ids,content_ratings"},
+        )
         return self._with_overview_fallback(f"/tv/{tv_id}", details)
 
     def get_tv_season(self, tv_id: int, season_num: int) -> dict[str, Any]:
@@ -695,17 +754,18 @@ class TMDbClient:
         return self._get("/person/popular", params={"page": page}).get("results", [])
 
     # --- Discover ---
-    def get_random_anime(self) -> Optional[dict[str, Any]]:
-        page = random.randint(1, 10)
-        results = self._get(
-            "/discover/movie",
-            params={
-                "with_genres": "16",
-                "with_origin_country": "JP",
-                "sort_by": "popularity.desc",
-                "page": page,
-            },
-        ).get("results", [])
+    def get_random_anime(
+        self, genre_ids: str = "16", family_mode: bool = False
+    ) -> Optional[dict[str, Any]]:
+        """Discover Japanese animated TV series, not just anime feature films."""
+        params = {
+            "with_genres": genre_ids, "with_original_language": "ja",
+            "sort_by": "popularity.desc", "vote_count.gte": 10,
+            "page": random.randint(1, 10),
+        }
+        results = self._get("/discover/tv", params=params).get("results", [])
+        if family_mode:
+            results = self.filter_family_tv(results)
         return random.choice(results) if results else None
 
     def discover_movies(self, **params: Any) -> dict[str, Any]:
@@ -719,14 +779,23 @@ class TMDbClient:
         results = self._get("/discover/movie", params=params).get("results", [])
         return random.choice(results) if results else None
 
-    def get_random_by_genre(self, genre_id: str) -> Optional[dict[str, Any]]:
-        return self._discover_random(with_genres=genre_id)
+    def get_random_by_genre(self, genre_id: str, family_mode: bool = False) -> Optional[dict[str, Any]]:
+        params: dict[str, Any] = {"with_genres": genre_id}
+        if family_mode:
+            params.update({"certification_country": "DE", "certification.lte": "6", "include_adult": "false"})
+        return self._discover_random(**params)
 
-    def get_random_by_company(self, company_id: str) -> Optional[dict[str, Any]]:
-        return self._discover_random(with_companies=company_id)
+    def get_random_by_company(self, company_id: str, family_mode: bool = False) -> Optional[dict[str, Any]]:
+        params: dict[str, Any] = {"with_companies": company_id}
+        if family_mode:
+            params.update({"certification_country": "DE", "certification.lte": "6", "include_adult": "false"})
+        return self._discover_random(**params)
 
-    def get_random_by_crew(self, person_id: str) -> Optional[dict[str, Any]]:
-        return self._discover_random(with_crew=person_id)
+    def get_random_by_crew(self, person_id: str, family_mode: bool = False) -> Optional[dict[str, Any]]:
+        params: dict[str, Any] = {"with_crew": person_id}
+        if family_mode:
+            params.update({"certification_country": "DE", "certification.lte": "6", "include_adult": "false"})
+        return self._discover_random(**params)
 
     def get_random_by_year(self, year: str) -> Optional[dict[str, Any]]:
         return self._discover_random(primary_release_year=year)
@@ -780,15 +849,75 @@ def _format_providers(providers: dict[str, Any], region: str = "US") -> str:
     return "\n".join(lines) + "\n" if lines else ""
 
 
-def _format_certification(release_dates: list[dict], region: str = "US") -> str:
-    for rd in release_dates:
-        if rd.get("iso_3166_1") == region:
-            certs = rd.get("release_dates", [])
-            for c in certs:
-                cert = c.get("certification", "")
-                if cert:
-                    return f"🔞 <b>Rated:</b> {_e(cert)}\n"
-    return ""
+def _family_certification(release_dates: list[dict]) -> Optional[str]:
+    """Return a known safe movie classification; unknown ratings are not family-safe."""
+    by_region = {item.get("iso_3166_1"): item.get("release_dates", []) for item in release_dates}
+    for region in ("US", "DE", "GB"):
+        for release in by_region.get(region, []):
+            value = (release.get("certification") or "").strip().upper()
+            if region == "US" and value in {"G", "PG"}:
+                return value
+            if region == "DE" and value in {"0", "6"}:
+                return f"FSK {value}"
+            if region == "GB" and value in {"U", "PG"}:
+                return value
+    return None
+
+
+def _has_family_movie_rating(release_dates: list[dict]) -> bool:
+    return _family_certification(release_dates) is not None
+
+
+def _has_family_tv_rating(results: list[dict]) -> bool:
+    by_region = {item.get("iso_3166_1"): item.get("rating", "") for item in results}
+    for region in ("US", "DE", "GB"):
+        value = str(by_region.get(region, "")).strip().upper()
+        if region == "US" and value in {"TV-Y", "TV-Y7", "TV-G", "TV-PG"}:
+            return True
+        if region == "DE" and value in {"0", "6"}:
+            return True
+        if region == "GB" and value in {"U", "PG"}:
+            return True
+    return False
+
+
+def _format_tv_certification(results: list[dict]) -> str:
+    ratings = {item.get("iso_3166_1"): item.get("rating", "") for item in results}
+    for region in ("DE", "US", "GB"):
+        value = str(ratings.get(region, "")).strip().upper()
+        if not value:
+            continue
+        if region == "DE":
+            label = {"0": "همه سنین (FSK 0)", "6": "۶+ (FSK 6)", "12": "۱۲+ (FSK 12)",
+                     "16": "۱۶+ (FSK 16)", "18": "۱۸+ (FSK 18)"}.get(value, f"رده‌بندی {value}")
+        else:
+            label = {"TV-Y": "مناسب خردسالان", "TV-Y7": "۷+",
+                     "TV-G": "همه سنین", "TV-PG": "با راهنمایی والدین",
+                     "TV-14": "۱۴+", "TV-MA": "۱۸+"}.get(value, f"رده‌بندی {value}")
+        return f"👨‍👩‍👧‍👦 <b>رده سنی سریال:</b> {_e(label)}\n"
+    return "ℹ️ <b>رده سنی سریال:</b> نامشخص\n"
+
+
+def _format_certification(release_dates: list[dict], region: str = "DE") -> str:
+    regions = [region] + [r for r in ("DE", "US", "GB") if r != region]
+    ratings = {rd.get("iso_3166_1"): rd.get("release_dates", []) for rd in release_dates}
+    for code in regions:
+        for entry in ratings.get(code, []):
+            cert = (entry.get("certification") or "").strip().upper()
+            if not cert:
+                continue
+            if code == "DE":
+                label = {"0": "همه سنین (FSK 0)", "6": "۶+ (FSK 6)",
+                         "12": "۱۲+ (FSK 12)", "16": "۱۶+ (FSK 16)",
+                         "18": "۱۸+ (FSK 18)"}.get(cert, f"رده‌بندی {cert}")
+            else:
+                label = {"G": "همه سنین", "PG": "با راهنمایی والدین",
+                         "PG-13": "۱۳+", "R": "۱۷+", "NC-17": "۱۸+",
+                         "U": "همه سنین", "12": "۱۲+", "15": "۱۵+", "18": "۱۸+"}.get(
+                             cert, f"رده‌بندی {cert}"
+                         )
+            return f"🔞 <b>رده سنی پیشنهادی:</b> {_e(label)}\n"
+    return "ℹ️ <b>رده سنی:</b> نامشخص\n"
 
 
 def _format_keywords(keywords: list[dict]) -> str:
@@ -815,10 +944,10 @@ def format_movie_caption(
     user_rating: Optional[int] = None,
     providers: Optional[dict[str, Any]] = None,
 ) -> str:
-    if media_type == "tv":
+    if media_type in ("tv", "anime_tv"):
         title = _e(item.get("name") or item.get("original_name") or "بدون عنوان")
         date_value = item.get("first_air_date") or "----"
-        icon = "📺"
+        icon = "🎌" if media_type == "anime_tv" else "📺"
     elif media_type == "anime":
         title = _e(item.get("title") or item.get("original_title") or "بدون عنوان")
         date_value = item.get("release_date") or "----"
@@ -845,7 +974,7 @@ def format_movie_caption(
         genre_line = f"🎭 <b>ژانر:</b> {names}\n"
 
     runtime_line = ""
-    if media_type == "tv":
+    if media_type in ("tv", "anime_tv"):
         episode_runtimes = item.get("episode_run_time") or []
         if episode_runtimes:
             runtime_line = f"⏱ <b>مدت هر قسمت:</b> {episode_runtimes[0]} دقیقه\n"
@@ -893,8 +1022,11 @@ def format_movie_caption(
     keywords = item.get("keywords", {}).get("keywords", [])
     keywords_line = _format_keywords(keywords)
 
-    release_dates = item.get("release_dates", {}).get("results", [])
-    cert_line = _format_certification(release_dates)
+    if media_type in ("tv", "anime_tv"):
+        cert_line = _format_tv_certification(item.get("content_ratings", {}).get("results", []))
+    else:
+        release_dates = item.get("release_dates", {}).get("results", [])
+        cert_line = _format_certification(release_dates)
 
     # External links
     external_ids = item.get("external_ids", {})
@@ -965,14 +1097,40 @@ def format_person_caption(person: dict[str, Any]) -> str:
     )
 
 
+def translate_review_to_persian(text: str) -> Optional[str]:
+    """Translate a TMDb review to Persian; fall back cleanly if translation is unavailable."""
+    if not text or not text.strip():
+        return None
+    if any("\u0600" <= char <= "\u06FF" for char in text):
+        return text
+    try:
+        response = requests.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": "auto", "tl": "fa", "dt": "t", "q": text[:4500]},
+            timeout=8,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        translated = "".join(
+            part[0] for part in (payload[0] or []) if isinstance(part, list) and part and part[0]
+        )
+        return translated.strip() or None
+    except (requests.RequestException, ValueError, TypeError, IndexError) as exc:
+        log.warning("Review translation unavailable: %s", exc)
+        return None
+
+
 def format_review(review: dict[str, Any]) -> str:
-    author = _e(review.get("author", "Anonymous"))
+    author = _e(review.get("author", "کاربر ناشناس"))
     rating = review.get("author_details", {}).get("rating")
-    content = _e(review.get("content", ""))
+    translated = review.get("translated_content") or ""
+    raw = translated or review.get("content", "")
+    content = _e(raw)
     if len(content) > 800:
         content = content[:797] + "..."
     rating_str = f"⭐ {rating}/10" if rating else ""
-    return f"📝 <b>نقد {author}</b> {rating_str}\n\n{content}"
+    note = "🇮🇷 ترجمه فارسی" if translated else "🌐 متن اصلی (ترجمه خودکار در دسترس نبود یا متن فارسی بود)"
+    return f"📝 <b>نقد {author}</b> {rating_str}\n<i>{note}</i>\n\n{content}"
 
 
 def format_season_caption(season: dict[str, Any], tv_title: str) -> str:
@@ -1014,16 +1172,49 @@ def get_youtube_trailer(item: dict[str, Any]) -> Optional[str]:
 # =========================================================================
 
 GENRES: list[tuple[str, str]] = [
-    ("28", "🎬 اکشن"),
-    ("35", "😂 کمدی"),
-    ("27", "👻 ترسناک"),
-    ("10749", "❤️ عاشقانه"),
-    ("878", "🚀 علمی-تخیلی"),
+    ("28", "⚔️ اکشن"), ("12", "🧭 ماجراجویی"),
+    ("16", "🎨 انیمیشن"), ("35", "😂 کمدی"),
+    ("80", "🕵️ جنایی"), ("99", "🎞 مستند"),
+    ("18", "🎭 درام"), ("10751", "👨‍👩‍👧‍👦 خانوادگی"),
+    ("14", "🐉 فانتزی"), ("36", "🏛 تاریخی"),
+    ("27", "👻 ترسناک"), ("10402", "🎵 موسیقی"),
+    ("9648", "🧩 معمایی"), ("10749", "❤️ عاشقانه"),
+    ("878", "🚀 علمی‌تخیلی"), ("53", "🔪 دلهره‌آور"),
+    ("10752", "🪖 جنگی"), ("37", "🤠 وسترن"),
+]
+
+ANIME_GENRES: list[tuple[str, str]] = [
+    ("16", "🌸 همه انیمه‌ها"),
+    ("16,10759", "⚔️ اکشن و ماجراجویی"),
+    ("16,35", "😂 کمدی"),
+    ("16,18", "🎭 درام و احساسی"),
+    ("16,10765", "🐉 فانتزی و علمی‌تخیلی"),
+    ("16,9648", "🧩 معمایی"),
+    ("16,10751", "👨‍👩‍👧‍👦 خانوادگی"),
+    ("16,80", "🕵️ جنایی"),
+    ("16,10762", "🧒 کودک"),
+    ("16,99", "📚 مستند"),
+    ("16,10768", "⚔️ سیاسی و جنگی"),
+    ("16,10766", "💞 ملودرام"),
+]
+
+TV_GENRES: list[tuple[str, str]] = [
+    ("10759", "⚔️ اکشن و ماجراجویی"),
     ("16", "🎨 انیمیشن"),
-    ("18", "🎭 درام"),
-    ("53", "🔪 هیجانی"),
-    ("12", "🗺 ماجراجویی"),
+    ("35", "😂 کمدی"),
     ("80", "🕵️ جنایی"),
+    ("99", "🎞 مستند"),
+    ("18", "🎭 درام"),
+    ("10751", "👨‍👩‍👧‍👦 خانوادگی"),
+    ("10762", "🧒 کودک"),
+    ("9648", "🧩 معمایی"),
+    ("10763", "📰 اخبار"),
+    ("10764", "🎥 واقع‌نما"),
+    ("10765", "🚀 علمی‌تخیلی و فانتزی"),
+    ("10766", "💞 ملودرام"),
+    ("10767", "🎤 گفتگو"),
+    ("10768", "🏛 سیاسی و جنگی"),
+    ("37", "🤠 وسترن"),
 ]
 
 COLLECTIONS: list[tuple[str, str, str]] = [
@@ -1062,8 +1253,12 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("🎭 ژانرها", callback_data="menu:genres"),
         ],
         [
-            InlineKeyboardButton("📺 سریال", callback_data="menu:tv"),
+            InlineKeyboardButton("📺 سریال و ژانرها", callback_data="menu:tv"),
             InlineKeyboardButton("🎌 انیمه", callback_data="menu:anime"),
+        ],
+        [
+            InlineKeyboardButton("🎯 چالش سینمایی", callback_data="menu:quiz"),
+            InlineKeyboardButton("💎 سرگرمی و کشف", callback_data="menu:hidden_gem"),
         ],
         [
             InlineKeyboardButton("❤️ علاقه‌مندی‌ها", callback_data="menu:favorites"),
@@ -1133,6 +1328,44 @@ def genres_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(label, callback_data=f"genre:{gid}") for gid, label in pair]
         )
     rows.append([InlineKeyboardButton("⬅ Main Menu", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def anime_genres_keyboard() -> InlineKeyboardMarkup:
+    rows = []
+    for i in range(0, len(ANIME_GENRES), 2):
+        rows.append([
+            InlineKeyboardButton(label, callback_data=f"animegenre:{genre_id}")
+            for genre_id, label in ANIME_GENRES[i:i + 2]
+        ])
+    rows.append([InlineKeyboardButton("⬅️ منوی اصلی", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def series_genres_keyboard() -> InlineKeyboardMarkup:
+    rows = []
+    for i in range(0, len(TV_GENRES), 2):
+        rows.append([
+            InlineKeyboardButton(label, callback_data=f"tvgenre:{genre_id}")
+            for genre_id, label in TV_GENRES[i:i + 2]
+        ])
+    rows.append([
+        InlineKeyboardButton("🎲 سریال تصادفی", callback_data="menu:tv_random"),
+        InlineKeyboardButton("🏠 خانه", callback_data="menu:home"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def quiz_keyboard(correct_id: int, options: list[dict[str, Any]]) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(
+            f"{index}. {item.get('title') or item.get('original_title') or 'بدون عنوان'}",
+            callback_data=f"quiz:{correct_id}:{item['id']}",
+        )]
+        for index, item in enumerate(options, 1)
+    ]
+    rows.append([InlineKeyboardButton("🔄 سؤال تازه", callback_data="menu:quiz")])
+    rows.append([InlineKeyboardButton("🏠 خانه", callback_data="menu:home")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -1295,14 +1528,18 @@ def seasons_keyboard(tv_id: int, seasons: list[dict[str, Any]]) -> InlineKeyboar
     return InlineKeyboardMarkup(buttons)
 
 
-def settings_keyboard(lang: str, daily: int, adult_filter: int = 1) -> InlineKeyboardMarkup:
-    daily_label = "🔔 Daily: ON" if daily else "🔕 Daily: OFF"
+def settings_keyboard(
+    lang: str, daily: int, adult_filter: int = 1, family_mode: int = 0
+) -> InlineKeyboardMarkup:
+    daily_label = "🔔 پیشنهاد روزانه: روشن" if daily else "🔕 پیشنهاد روزانه: خاموش"
     adult_label = "🔞 محتوای بزرگسال: مسدود" if adult_filter else "🔞 محتوای بزرگسال: آزاد"
+    family_label = "👨‍👩‍👧‍👦 تماشای خانوادگی: روشن" if family_mode else "👨‍👩‍👧‍👦 تماشای خانوادگی: خاموش"
     buttons = [
         [InlineKeyboardButton(daily_label, callback_data="toggle:daily")],
         [InlineKeyboardButton(adult_label, callback_data="toggle:adult")],
-        [InlineKeyboardButton("🗑 Clear History", callback_data="clear:history")],
-        [InlineKeyboardButton("⬅ Main Menu", callback_data="menu:home")],
+        [InlineKeyboardButton(family_label, callback_data="toggle:family")],
+        [InlineKeyboardButton("🗑 پاک کردن تاریخچه", callback_data="clear:history")],
+        [InlineKeyboardButton("⬅️ منوی اصلی", callback_data="menu:home")],
     ]
     return InlineKeyboardMarkup(buttons)
 
@@ -1402,7 +1639,7 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(
         "⚙️ <b>Settings</b>",
         parse_mode=ParseMode.HTML,
-        reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"]),
+        reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"], settings["family_mode"]),
     )
 
 
@@ -1543,13 +1780,13 @@ async def _send_tv_or_anime(
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
     try:
-        details = await asyncio.to_thread(tmdb.get_tv_details, item["id"]) if media_type == "tv" else item
+        details = await asyncio.to_thread(tmdb.get_tv_details, item["id"]) if media_type in ("tv", "anime_tv") else item
     except TMDbError as exc:
         log.error("Failed to fetch TV details for id=%s: %s", item.get("id"), exc)
         details = item
 
     caption = format_movie_caption(details, media_type=media_type)
-    keyboard = tv_actions_keyboard(details["id"], refresh_callback=f"menu:{refresh_action}", refresh_label=refresh_label)
+    keyboard = tv_actions_keyboard(details["id"], refresh_callback=refresh_action, refresh_label=refresh_label)
     image = poster_url(details)
 
     chat = update_or_query.effective_chat if hasattr(update_or_query, "effective_chat") else None
@@ -1612,6 +1849,8 @@ async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYP
 
     telegram_id = update.effective_user.id
     tmdb: TMDbClient = context.bot_data["tmdb"]
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(telegram_id)["family_mode"])
 
     try:
         if action == "home":
@@ -1632,7 +1871,10 @@ async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYP
                 reply_markup=navigation_keyboard(),
             )
         elif action == "trending":
-            movies = (await asyncio.to_thread(tmdb.get_trending, "movie", "week"))[:8]
+            movies = (await asyncio.to_thread(tmdb.get_trending, "movie", "week"))[:30]
+            if family_mode:
+                movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
+            movies = movies[:8]
             if not movies:
                 await message.reply_text("فعلاً فیلم ترندی پیدا نشد.")
                 return
@@ -1657,6 +1899,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     tmdb: TMDbClient = context.bot_data["tmdb"]
     db: Database = context.bot_data["db"]
     telegram_id = query.from_user.id
+    family_mode = bool(db.get_user_settings(telegram_id)["family_mode"])
 
     try:
         if action == "home":
@@ -1672,7 +1915,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "hidden_gem":
-            movie = await asyncio.to_thread(tmdb.get_hidden_gem)
+            movie = await asyncio.to_thread(tmdb.get_hidden_gem, family_mode)
             if movie is None:
                 await query.message.reply_text("💎 فعلاً جواهر پنهانی پیدا نکردم؛ دوباره امتحان کن.", reply_markup=back_to_menu_keyboard())
                 return
@@ -1691,28 +1934,57 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
         elif action == "random":
-            movie = await asyncio.to_thread(tmdb.get_random_movie)
+            movie = await asyncio.to_thread(tmdb.get_random_movie, family_mode)
             if movie is None:
                 await query.message.reply_text("😕 Couldn't find a movie right now, try again.")
                 return
             await _send_movie(query, context, movie, telegram_id)
 
         elif action == "tv":
-            show = await asyncio.to_thread(tmdb.get_random_tv)
+            await query.message.reply_text(
+                "📺 <b>دنیای سریال‌ها</b>\nژانر مورد علاقه‌ات را انتخاب کن:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=series_genres_keyboard(),
+            )
+
+        elif action == "tv_random":
+            show = await asyncio.to_thread(tmdb.get_random_tv, family_mode)
             if show is None:
-                await query.message.reply_text("😕 سریالی پیدا نشد، دوباره امتحان کن.")
+                await query.message.reply_text("😕 سریالی با این رده‌بندی پیدا نشد؛ ژانر دیگری را امتحان کن.")
                 return
             await _send_tv_or_anime(
-                query, context, show, "tv", refresh_action="tv", refresh_label="🔄 سریال دیگر"
+                query, context, show, "tv",
+                refresh_action="menu:tv_random", refresh_label="🔄 سریال دیگر",
             )
 
         elif action == "anime":
-            anime = await asyncio.to_thread(tmdb.get_random_anime)
-            if anime is None:
-                await query.message.reply_text("😕 انیمه‌ای پیدا نشد، دوباره امتحان کن.")
+            await query.message.reply_text(
+                "🎌 <b>دنیای انیمه</b>\nژانر مورد علاقه‌ات را انتخاب کن؛ این بخش روی سریال‌های انیمه‌ای ژاپنی تمرکز دارد:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=anime_genres_keyboard(),
+            )
+
+        elif action == "quiz":
+            pool = await asyncio.to_thread(tmdb.get_popular, random.randint(1, 10))
+            if family_mode:
+                pool = await asyncio.to_thread(tmdb.filter_family_movies, pool)
+            pool = [item for item in pool if item.get("id") and item.get("title") and item.get("overview")]
+            if len(pool) < 4:
+                await query.message.reply_text("برای این فیلتر سؤال کافی پیدا نشد؛ حالت خانوادگی را بررسی یا دوباره امتحان کن.")
                 return
-            await _send_tv_or_anime(
-                query, context, anime, "anime", refresh_action="anime", refresh_label="🔄 انیمه دیگر"
+            options = random.sample(pool, 4)
+            correct = random.choice(options)
+            random.shuffle(options)
+            overview = _e(correct.get("overview", ""))
+            if len(overview) > 700:
+                overview = overview[:697] + "..."
+            year = (correct.get("release_date") or "----")[:4]
+            await query.message.reply_text(
+                f"🎯 <b>چالش سینمایی</b>\nاز روی خلاصه داستان حدس بزن اسم فیلم چیست.\n\n"
+                f"🧩 <b>خلاصه:</b> {overview}\n\n📅 سال انتشار: {year}\n"
+                "یکی از گزینه‌ها را انتخاب کن:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=quiz_keyboard(correct["id"], options),
             )
 
         elif action == "genres":
@@ -1722,9 +1994,12 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await query.message.reply_text("🎬 یک مجموعه انتخاب کن:", reply_markup=collections_keyboard())
 
         elif action == "trending":
-            movies = (await asyncio.to_thread(tmdb.get_trending, "movie", "week"))[:8]
+            movies = (await asyncio.to_thread(tmdb.get_trending, "movie", "week"))[:30]
+            if family_mode:
+                movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
+            movies = movies[:8]
             if not movies:
-                await query.message.reply_text("😕 No trending movies found right now.")
+                await query.message.reply_text("برای این فیلتر فیلم ترندِ دارای رده‌بندی خانوادگی پیدا نشد.")
                 return
             await query.message.reply_text(
                 add_bot_footer("🔥 <b>ترندهای این هفته</b>"),
@@ -1734,8 +2009,10 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         elif action == "top_rated":
             movies = (await asyncio.to_thread(tmdb.get_top_rated))[:8]
+            if family_mode:
+                movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
             if not movies:
-                await query.message.reply_text("😕 No top rated movies found right now.")
+                await query.message.reply_text("فیلم برتر با رده‌بندی خانوادگی پیدا نشد.")
                 return
             await query.message.reply_text(
                 add_bot_footer("⭐ <b>برترین فیلم‌ها</b>"),
@@ -1745,8 +2022,10 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         elif action == "now_playing":
             movies = (await asyncio.to_thread(tmdb.get_now_playing))[:8]
+            if family_mode:
+                movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
             if not movies:
-                await query.message.reply_text("😕 No now playing movies found.")
+                await query.message.reply_text("فیلم خانوادگیِ در حال اکران پیدا نشد.")
                 return
             await query.message.reply_text(
                 add_bot_footer("🆕 <b>اکران‌شده‌ها</b>"),
@@ -1756,8 +2035,10 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         elif action == "upcoming":
             movies = (await asyncio.to_thread(tmdb.get_upcoming))[:8]
+            if family_mode:
+                movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
             if not movies:
-                await query.message.reply_text("😕 No upcoming movies found.")
+                await query.message.reply_text("فیلم خانوادگیِ به‌زودی با رده‌بندی مشخص پیدا نشد.")
                 return
             await query.message.reply_text(
                 add_bot_footer("📅 <b>فیلم‌های به‌زودی</b>"),
@@ -1794,7 +2075,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await query.message.reply_text(
                 "⚙️ <b>Settings</b>",
                 parse_mode=ParseMode.HTML,
-                reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"]),
+                reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"], settings["family_mode"]),
             )
 
         elif action == "person":
@@ -2045,8 +2326,12 @@ async def on_similar_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     movie_id = int(query.data.split(":", 1)[1])
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(query.from_user.id)["family_mode"])
     try:
         similar = await asyncio.to_thread(tmdb.get_similar_movies, movie_id)
+        if family_mode:
+            similar = await asyncio.to_thread(tmdb.filter_family_movies, similar)
     except TMDbError as exc:
         log.error("Failed to fetch similar movies for id=%s: %s", movie_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2069,8 +2354,12 @@ async def on_recommendation_button(update: Update, context: ContextTypes.DEFAULT
     movie_id = int(query.data.split(":", 1)[1])
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(query.from_user.id)["family_mode"])
     try:
         recs = await asyncio.to_thread(tmdb.get_movie_recommendations, movie_id)
+        if family_mode:
+            recs = await asyncio.to_thread(tmdb.filter_family_movies, recs)
     except TMDbError as exc:
         log.error("Failed to fetch recommendations for id=%s: %s", movie_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2124,6 +2413,13 @@ async def on_reviews_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     selected = reviews[:3]
+    # Translation runs off the asyncio event loop. If translation fails, the
+    # original review remains visible and is labelled as such.
+    for review in selected:
+        original = review.get("content", "")
+        translated = await asyncio.to_thread(translate_review_to_persian, original)
+        if translated and translated != original:
+            review["translated_content"] = translated
     review_text = "\n\n━━━━━━━━━━━━━━\n\n".join(
         format_review(review) for review in selected
     )
@@ -2145,10 +2441,12 @@ async def on_genre_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await query.answer()
     genre_id = query.data.split(":", 1)[1]
     tmdb: TMDbClient = context.bot_data["tmdb"]
+    db: Database = context.bot_data["db"]
     telegram_id = query.from_user.id
+    family_mode = bool(db.get_user_settings(telegram_id)["family_mode"])
 
     try:
-        movie = await asyncio.to_thread(tmdb.get_random_by_genre, genre_id)
+        movie = await asyncio.to_thread(tmdb.get_random_by_genre, genre_id, family_mode)
     except TMDbError as exc:
         log.error("TMDb genre discover failed for genre=%s: %s", genre_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2171,8 +2469,12 @@ async def on_mood_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     tmdb: TMDbClient = context.bot_data["tmdb"]
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(query.from_user.id)["family_mode"])
     try:
-        movie = await asyncio.to_thread(tmdb.get_random_by_mood, mood["genres"], mood["rating"])
+        movie = await asyncio.to_thread(
+            tmdb.get_random_by_mood, mood["genres"], mood["rating"], family_mode
+        )
     except TMDbError as exc:
         log.error("Mood discovery failed for mood=%s: %s", mood_key, exc)
         await query.message.reply_text("⚠️ سرویس فیلم موقتاً در دسترس نیست. کمی بعد دوباره امتحان کن.")
@@ -2200,11 +2502,13 @@ async def on_collection_button(update: Update, context: ContextTypes.DEFAULT_TYP
     tmdb: TMDbClient = context.bot_data["tmdb"]
     telegram_id = query.from_user.id
 
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(telegram_id)["family_mode"])
     try:
         if kind == "company":
-            movie = await asyncio.to_thread(tmdb.get_random_by_company, collection_id)
+            movie = await asyncio.to_thread(tmdb.get_random_by_company, collection_id, family_mode)
         else:
-            movie = await asyncio.to_thread(tmdb.get_random_by_crew, collection_id)
+            movie = await asyncio.to_thread(tmdb.get_random_by_crew, collection_id, family_mode)
     except TMDbError as exc:
         log.error("TMDb collection discover failed for %s=%s: %s", kind, collection_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
@@ -2230,8 +2534,80 @@ async def on_view_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         log.error("Failed to fetch movie details for view id=%s: %s", movie_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
         return
+    db: Database = context.bot_data["db"]
+    if db.get_user_settings(telegram_id)["family_mode"] and not _has_family_movie_rating(
+        movie.get("release_dates", {}).get("results", [])
+    ):
+        await query.message.reply_text(
+            "🔞 این عنوان رده‌بندی تأییدشده مناسب خانواده ندارد یا اطلاعات سنی آن ثبت نشده است؛ در حالت خانوادگی نمایش داده نمی‌شود."
+        )
+        return
 
     await _send_movie(query, context, movie, telegram_id)
+
+
+async def on_tv_genre_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    genre_id = query.data.split(":", 1)[1]
+    tmdb: TMDbClient = context.bot_data["tmdb"]
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(query.from_user.id)["family_mode"])
+    try:
+        show = await asyncio.to_thread(tmdb.get_random_tv_by_genre, genre_id, family_mode)
+    except TMDbError as exc:
+        log.error("TV genre discovery failed for genre=%s: %s", genre_id, exc)
+        await query.message.reply_text("⚠️ دریافت سریال‌ها موقتاً با خطا روبه‌رو شد.")
+        return
+    if show is None:
+        await query.message.reply_text(
+            "برای این ژانر سریالی با رده‌بندی انتخاب‌شده پیدا نشد.",
+            reply_markup=series_genres_keyboard(),
+        )
+        return
+    await _send_tv_or_anime(
+        query, context, show, "tv",
+        refresh_action=f"tvgenre:{genre_id}",
+        refresh_label="🔄 سریال بعدی از همین ژانر",
+    )
+
+
+async def on_anime_genre_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    genre_ids = query.data.split(":", 1)[1]
+    tmdb: TMDbClient = context.bot_data["tmdb"]
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(query.from_user.id)["family_mode"])
+    try:
+        show = await asyncio.to_thread(tmdb.get_random_anime, genre_ids, family_mode)
+    except TMDbError as exc:
+        log.error("Anime series discovery failed for genres=%s: %s", genre_ids, exc)
+        await query.message.reply_text("⚠️ دریافت انیمه موقتاً با خطا روبه‌رو شد؛ دوباره امتحان کن.")
+        return
+    if show is None:
+        await query.message.reply_text(
+            "برای این ژانر سریال انیمه‌ای با رده‌بندی انتخاب‌شده پیدا نشد.",
+            reply_markup=anime_genres_keyboard(),
+        )
+        return
+    await _send_tv_or_anime(
+        query, context, show, "anime_tv",
+        refresh_action=f"animegenre:{genre_ids}",
+        refresh_label="🔄 انیمه بعدی از همین ژانر",
+    )
+
+
+async def on_quiz_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    _, correct_raw, selected_raw = query.data.split(":")
+    correct_id = int(correct_raw)
+    selected_id = int(selected_raw)
+    if selected_id == correct_id:
+        await query.answer("آفرین! جواب درست بود 🎉", show_alert=True)
+    else:
+        await query.answer("این گزینه درست نبود؛ جواب صحیح را در ادامه می‌بینی.", show_alert=True)
+    await _send_movie(query, context, {"id": correct_id}, query.from_user.id)
 
 
 async def on_view_tv_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2246,8 +2622,16 @@ async def on_view_tv_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         log.error("Failed to fetch TV details for id=%s: %s", tv_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
         return
+    db: Database = context.bot_data["db"]
+    if db.get_user_settings(query.from_user.id)["family_mode"] and not _has_family_tv_rating(
+        show.get("content_ratings", {}).get("results", [])
+    ):
+        await query.message.reply_text(
+            "🔞 این سریال رده‌بندی تأییدشده مناسب خانواده ندارد یا رده سنی آن مشخص نیست."
+        )
+        return
 
-    await _send_tv_or_anime(query, context, show, "tv", refresh_action="tv", refresh_label="🔄 سریال دیگر")
+    await _send_tv_or_anime(query, context, show, "tv", refresh_action="menu:tv_random", refresh_label="🔄 سریال دیگر")
 
 
 async def on_person_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2361,7 +2745,7 @@ async def on_settings_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await query.message.reply_text(
             "⚙️ <b>تنظیمات ذخیره شد.</b>",
             parse_mode=ParseMode.HTML,
-            reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"]),
+            reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"], settings["family_mode"]),
         )
     elif action == "adult":
         settings = db.get_user_settings(telegram_id)
@@ -2372,7 +2756,24 @@ async def on_settings_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await query.message.reply_text(
             "⚙️ <b>تنظیمات ذخیره شد.</b>",
             parse_mode=ParseMode.HTML,
-            reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"]),
+            reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"], settings["family_mode"]),
+        )
+    elif action == "family":
+        settings = db.get_user_settings(telegram_id)
+        new_val = 0 if settings["family_mode"] else 1
+        db.update_user_settings(telegram_id, family_mode=new_val)
+        settings = db.get_user_settings(telegram_id)
+        message = (
+            "👨‍👩‍👧‍👦 حالت خانوادگی روشن شد؛ پیشنهادها و جست‌وجوها فقط عنوان‌های دارای رده‌بندی مناسب خانواده را نشان می‌دهند."
+            if new_val else "حالت خانوادگی خاموش شد؛ فیلتر سخت‌گیرانه رده سنی برداشته شد."
+        )
+        await query.answer("تنظیمات ذخیره شد ✅", show_alert=False)
+        await query.message.reply_text(
+            message,
+            reply_markup=settings_keyboard(
+                settings["language"], settings["daily_recommendation"],
+                settings["adult_filter"], settings["family_mode"],
+            ),
         )
     elif action == "history":
         db.clear_search_history(telegram_id)
@@ -2460,6 +2861,8 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     results = data.get("results", [])
     total_pages = data.get("total_pages", 1)
+    if user_settings["family_mode"]:
+        results = await asyncio.to_thread(tmdb.filter_family_movies, results)
 
     if not results:
         await update.message.reply_text(
@@ -2509,6 +2912,8 @@ async def on_search_page_button(update: Update, context: ContextTypes.DEFAULT_TY
 
     results = data.get("results", [])
     total_pages = data.get("total_pages", 1)
+    if user_settings["family_mode"]:
+        results = await asyncio.to_thread(tmdb.filter_family_movies, results)
 
     if not results:
         await query.message.reply_text("😕 No more results.")
@@ -2618,42 +3023,34 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 # =========================================================================
 
 async def daily_recommendation_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Sends a daily random movie recommendation to subscribed users."""
+    """Send a daily recommendation respecting each user's family filter."""
     db: Database = context.bot_data["db"]
     tmdb: TMDbClient = context.bot_data["tmdb"]
     users = db.get_users_with_daily_enabled()
 
-    if not users:
-        return
-
-    movie = await asyncio.to_thread(tmdb.get_random_movie)
-    if movie is None:
-        return
-
-    try:
-        details = await asyncio.to_thread(tmdb.get_movie_details, movie["id"])
-    except TMDbError:
-        details = movie
-
-    caption = format_movie_caption(details)
-    image = poster_url(details)
-
     for uid in users:
+        settings = db.get_user_settings(uid)
+        family_mode = bool(settings["family_mode"])
         try:
+            movie = await asyncio.to_thread(tmdb.get_random_movie, family_mode)
+            if movie is None:
+                continue
+            details = await asyncio.to_thread(tmdb.get_movie_details, movie["id"])
+            if family_mode and not _has_family_movie_rating(
+                details.get("release_dates", {}).get("results", [])
+            ):
+                continue
+            caption = format_movie_caption(details)
+            image = poster_url(details)
             if image:
                 await context.bot.send_photo(
-                    chat_id=uid,
-                    photo=image,
-                    caption=caption,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=back_to_menu_keyboard(),
+                    chat_id=uid, photo=image, caption=caption,
+                    parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard(),
                 )
             else:
                 await context.bot.send_message(
-                    chat_id=uid,
-                    text=caption,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=back_to_menu_keyboard(),
+                    chat_id=uid, text=caption,
+                    parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard(),
                 )
         except Exception as exc:
             log.warning("Daily recommendation failed for user %s: %s", uid, exc)
@@ -2716,6 +3113,9 @@ def build_application(config: Config) -> Application:
     application.add_handler(CallbackQueryHandler(on_recommendation_button, pattern=r"^rec:"))
     application.add_handler(CallbackQueryHandler(on_reviews_button, pattern=r"^reviews:"))
     application.add_handler(CallbackQueryHandler(on_genre_button, pattern=r"^genre:"))
+    application.add_handler(CallbackQueryHandler(on_anime_genre_button, pattern=r"^animegenre:"))
+    application.add_handler(CallbackQueryHandler(on_tv_genre_button, pattern=r"^tvgenre:"))
+    application.add_handler(CallbackQueryHandler(on_quiz_answer, pattern=r"^quiz:"))
     application.add_handler(CallbackQueryHandler(on_mood_button, pattern=r"^mood:"))
     application.add_handler(CallbackQueryHandler(on_collection_button, pattern=r"^collection:"))
     application.add_handler(CallbackQueryHandler(on_view_button, pattern=r"^view:"))
