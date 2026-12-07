@@ -2944,7 +2944,9 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             reply_markup=back_to_menu_keyboard(),
         )
         await _remember_screen(context, sent)
-        return for pagination (query stays server-side, never in
+        return
+
+    # Store search state for pagination (query stays server-side, never in
     # callback_data — see the note in search_results_keyboard).
     context.user_data["last_search_query"] = query_text
 
