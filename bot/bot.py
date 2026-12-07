@@ -1,12 +1,12 @@
 """
-Telegram Movie Recommendation Bot — Ultimate Edition
+MovieBot — Vibe Edition
 =====================================================
 
-A production-ready single-file Telegram bot for movie discovery via TMDb.
+A production-ready, Persian-first Telegram movie discovery bot powered by TMDb.
 Features: random picks, search (paginated), trending (movie/tv), top-rated,
 now playing, upcoming, airing today, on the air, genres, collections,
 TV shows, anime, favorites, watchlist, ratings, search history, inline mode,
-AI recommendations, daily jobs, admin broadcast, person search, reviews,
+mood-based picks, daily jobs, admin broadcast, person search, reviews,
 watch providers, IMDb links, keywords, certifications, backdrops, share,
 user stats, data export, advanced discover, and user settings.
 
@@ -20,10 +20,9 @@ SETUP
      BOT_TOKEN=your_telegram_bot_token
      TMDB_API_KEY=your_tmdb_api_key
      ADMIN_ID=123456789          # optional, your numeric Telegram ID
-     GEMINI_API_KEY=your_key     # optional, for AI recommendations
 
 3) Run:
-     python movie_bot.py
+     python bot.py
 """
 
 from __future__ import annotations
@@ -78,7 +77,7 @@ LOGS_DIR.mkdir(exist_ok=True)
 DB_PATH = DATA_DIR / "movie_bot.db"
 LOG_PATH = LOGS_DIR / "bot.log"
 
-__version__ = "3.0.0"
+__version__ = "4.0.0"
 
 
 @dataclass(frozen=True)
@@ -88,14 +87,12 @@ class Config:
     bot_token: str
     tmdb_api_key: str
     admin_id: Optional[int]
-    gemini_api_key: Optional[str]
 
     @staticmethod
     def load() -> "Config":
         bot_token = os.getenv("BOT_TOKEN", "").strip()
         tmdb_api_key = os.getenv("TMDB_API_KEY", "").strip()
         admin_id_raw = os.getenv("ADMIN_ID", "").strip()
-        gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip() or None
 
         missing = []
         if not bot_token:
@@ -119,7 +116,6 @@ class Config:
             bot_token=bot_token,
             tmdb_api_key=tmdb_api_key,
             admin_id=admin_id,
-            gemini_api_key=gemini_api_key,
         )
 
 
@@ -589,6 +585,36 @@ class TMDbClient:
         results = self._get("/movie/popular", params={"page": page}).get("results", [])
         return random.choice(results) if results else None
 
+    def get_random_by_mood(self, genre_ids: str, min_rating: float = 6.5) -> Optional[dict[str, Any]]:
+        """Pick a well-rated movie matching a curated mood/genre combination."""
+        page = random.randint(1, 5)
+        results = self._get(
+            "/discover/movie",
+            params={
+                "with_genres": genre_ids,
+                "vote_average.gte": min_rating,
+                "vote_count.gte": 150,
+                "sort_by": "popularity.desc",
+                "page": page,
+            },
+        ).get("results", [])
+        return random.choice(results) if results else None
+
+    def get_hidden_gem(self) -> Optional[dict[str, Any]]:
+        """Find a strong-rated, less-mainstream title using TMDb vote statistics."""
+        page = random.randint(1, 5)
+        results = self._get(
+            "/discover/movie",
+            params={
+                "vote_average.gte": 7.0,
+                "vote_count.gte": 80,
+                "vote_count.lte": 1500,
+                "sort_by": "vote_average.desc",
+                "page": page,
+            },
+        ).get("results", [])
+        return random.choice(results) if results else None
+
     def search_movies(self, query: str, page: int = 1, include_adult: bool = False) -> dict[str, Any]:
         return self._get(
             "/search/movie",
@@ -688,54 +714,7 @@ class TMDbClient:
 
 
 # =========================================================================
-# 6. GEMINI CLIENT
-# =========================================================================
-
-GEMINI_MODEL = "gemini-3.6-flash"
-GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-
-
-class GeminiError(Exception):
-    """Raised when the Gemini API cannot fulfill a request."""
-
-
-class GeminiClient:
-    """Thin wrapper around the Gemini API for free-text movie recommendations."""
-
-    def __init__(self, api_key: str) -> None:
-        self._api_key = api_key
-        self._session = requests.Session()
-
-    def suggest_movie_title(self, user_request: str) -> str:
-        prompt = (
-            "You are a movie recommendation assistant. Based on the user's "
-            "request below (which may be in Persian or English), suggest "
-            "exactly ONE specific real movie that best matches what they "
-            "want. Reply with ONLY the movie's official English title "
-            "(add the release year in parentheses if it helps disambiguate) "
-            "and nothing else — no explanation, no quotes, no extra text.\n\n"
-            f"User's request: {user_request}"
-        )
-        try:
-            response = self._session.post(
-                GEMINI_URL,
-                headers={
-                    "x-goog-api-key": self._api_key,
-                    "Content-Type": "application/json",
-                },
-                json={"contents": [{"parts": [{"text": prompt}]}]},
-                timeout=15,
-            )
-            response.raise_for_status()
-            data = response.json()
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            return text.strip()
-        except (requests.RequestException, KeyError, IndexError, ValueError) as exc:
-            raise GeminiError("Gemini request failed") from exc
-
-
-# =========================================================================
-# 7. FORMATTING HELPERS
+# 6. FORMATTING HELPERS
 # =========================================================================
 
 def _e(text: Any) -> str:
@@ -1035,44 +1014,72 @@ COLLECTIONS: list[tuple[str, str, str]] = [
 PAGE_SIZE = 5
 
 
+MOODS: dict[str, dict[str, Any]] = {
+    "chill": {"title": "ریلکس و حال‌خوب", "emoji": "🌿", "genres": "35|16|10751", "rating": 6.4},
+    "mind": {"title": "ذهن‌درگیرکن و خفن", "emoji": "🧠", "genres": "878|9648|53", "rating": 6.8},
+    "adrenaline": {"title": "آدرنالین خالص", "emoji": "⚡", "genres": "28|12|53", "rating": 6.5},
+    "date": {"title": "قرار دونفره", "emoji": "💘", "genres": "10749|35", "rating": 6.3},
+    "dark": {"title": "دارک و مرموز", "emoji": "🌙", "genres": "27|53|9648", "rating": 6.4},
+    "emotional": {"title": "احساسی و عمیق", "emoji": "🥹", "genres": "18|10749", "rating": 6.8},
+}
+
+
 def main_menu_keyboard() -> InlineKeyboardMarkup:
     buttons = [
-        [InlineKeyboardButton("🧠 پیشنهاد هوشمند", callback_data="menu:ai")],
+        [InlineKeyboardButton("✨ امشب چی ببینم؟ | انتخاب با وایب", callback_data="menu:mood")],
         [
-            InlineKeyboardButton("🎲 Random Movie", callback_data="menu:random"),
-            InlineKeyboardButton("🔥 Trending", callback_data="menu:trending"),
+            InlineKeyboardButton("🔥 ترندهای روز", callback_data="menu:trending"),
+            InlineKeyboardButton("💎 جواهر پنهان", callback_data="menu:hidden_gem"),
         ],
         [
-            InlineKeyboardButton("⭐ Top Rated", callback_data="menu:top_rated"),
-            InlineKeyboardButton("🆕 Now Playing", callback_data="menu:now_playing"),
+            InlineKeyboardButton("🎲 سورپرایزم کن", callback_data="menu:random"),
+            InlineKeyboardButton("🏆 برترین‌ها", callback_data="menu:top_rated"),
         ],
         [
-            InlineKeyboardButton("📅 Upcoming", callback_data="menu:upcoming"),
-            InlineKeyboardButton("📺 TV Shows", callback_data="menu:tv"),
+            InlineKeyboardButton("📺 سریال", callback_data="menu:tv"),
+            InlineKeyboardButton("🎌 انیمه", callback_data="menu:anime"),
         ],
         [
-            InlineKeyboardButton("🎌 Anime", callback_data="menu:anime"),
             InlineKeyboardButton("🎭 ژانرها", callback_data="menu:genres"),
-        ],
-        [
             InlineKeyboardButton("🎬 مجموعه‌ها", callback_data="menu:collections"),
-            InlineKeyboardButton("🔍 Person Search", callback_data="menu:person"),
         ],
         [
-            InlineKeyboardButton("❤️ Favorites", callback_data="menu:favorites"),
-            InlineKeyboardButton("📋 Watchlist", callback_data="menu:watchlist"),
+            InlineKeyboardButton("🍿 تازه‌اکران‌ها", callback_data="menu:now_playing"),
+            InlineKeyboardButton("🗓 به‌زودی", callback_data="menu:upcoming"),
         ],
         [
-            InlineKeyboardButton("📜 History", callback_data="menu:history"),
-            InlineKeyboardButton("⚙️ Settings", callback_data="menu:settings"),
+            InlineKeyboardButton("❤️ موردعلاقه‌ها", callback_data="menu:favorites"),
+            InlineKeyboardButton("📌 واچ‌لیست", callback_data="menu:watchlist"),
         ],
         [
-            InlineKeyboardButton("📊 My Stats", callback_data="menu:stats"),
-            InlineKeyboardButton("📤 Export", callback_data="menu:export"),
+            InlineKeyboardButton("📊 پروفایل سینمایی", callback_data="menu:stats"),
+            InlineKeyboardButton("⚙️ تنظیمات", callback_data="menu:settings"),
         ],
-        [InlineKeyboardButton("❓ Help", callback_data="menu:help")],
+        [
+            InlineKeyboardButton("🔎 جست‌وجوی بازیگر", callback_data="menu:person"),
+            InlineKeyboardButton("📜 تاریخچه", callback_data="menu:history"),
+        ],
+        [
+            InlineKeyboardButton("📤 خروجی اطلاعات", callback_data="menu:export"),
+            InlineKeyboardButton("❔ راهنما", callback_data="menu:help"),
+        ],
     ]
     return InlineKeyboardMarkup(buttons)
+
+
+def mood_keyboard() -> InlineKeyboardMarkup:
+    rows = []
+    mood_items = list(MOODS.items())
+    for i in range(0, len(mood_items), 2):
+        row = []
+        for key, mood in mood_items[i:i + 2]:
+            row.append(InlineKeyboardButton(
+                f"{mood['emoji']} {mood['title']}", callback_data=f"mood:{key}"
+            ))
+        rows.append(row)
+    rows.append([InlineKeyboardButton("🎲 خودت انتخاب کن", callback_data="menu:random")])
+    rows.append([InlineKeyboardButton("⬅️ منوی اصلی", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
 
 
 def genres_keyboard() -> InlineKeyboardMarkup:
@@ -1117,10 +1124,10 @@ def movie_actions_keyboard(
     refresh_label: str = "🎲 Another Random",
     trailer_url: Optional[str] = None,
 ) -> InlineKeyboardMarkup:
-    fav_label = "💔 Remove Favorite" if is_favorite else "❤️ Add Favorite"
-    wl_label = "➖ Remove Watchlist" if is_watchlist else "📋 Add Watchlist"
+    fav_label = "💔 حذف از علاقه‌مندی" if is_favorite else "❤️ افزودن به علاقه‌مندی"
+    wl_label = "➖ حذف از واچ‌لیست" if is_watchlist else "📌 افزودن به واچ‌لیست"
     wl_data = f"unwl:{movie_id}" if is_watchlist else f"wl:{movie_id}"
-    rate_label = f"⭐ Rate ({user_rating}/10)" if user_rating else "⭐ Rate"
+    rate_label = f"⭐ امتیاز شما: {user_rating}/10" if user_rating else "⭐ امتیاز دادن"
 
     top_row = [
         InlineKeyboardButton(fav_label, callback_data=f"fav:{movie_id}"),
@@ -1136,12 +1143,12 @@ def movie_actions_keyboard(
         top_row,
         second_row,
         [
-            InlineKeyboardButton("👍 موارد مشابه", callback_data=f"similar:{movie_id}"),
-            InlineKeyboardButton("🎯 Recommendations", callback_data=f"rec:{movie_id}"),
+            InlineKeyboardButton("🧩 مشابه‌ها", callback_data=f"similar:{movie_id}"),
+            InlineKeyboardButton("🎯 پیشنهادهای مرتبط", callback_data=f"rec:{movie_id}"),
         ],
         [
-            InlineKeyboardButton("📝 Reviews", callback_data=f"reviews:{movie_id}"),
-            InlineKeyboardButton("📤 Share", switch_inline_query=f"id{movie_id}"),
+            InlineKeyboardButton("📝 نقدها", callback_data=f"reviews:{movie_id}"),
+            InlineKeyboardButton("📤 اشتراک‌گذاری", switch_inline_query=f"id{movie_id}"),
         ],
         [InlineKeyboardButton(refresh_label, callback_data=refresh_callback)],
         [InlineKeyboardButton("⬅ Main Menu", callback_data="menu:home")],
@@ -1270,34 +1277,25 @@ def back_to_menu_keyboard() -> InlineKeyboardMarkup:
 # =========================================================================
 
 WELCOME_TEXT = (
-    "🎬 <b>Welcome to MovieBot!</b>\n\n"
-    "I help you discover movies to watch — trending picks, top-rated "
-    "classics, random surprises, search by title, TV shows, anime, "
-    "person search, favorites, watchlist, ratings, and more.\n\n"
-    "Use the menu below to get started, or just type a movie name to search."
+    "🎬 <b>به MovieBot خوش اومدی!</b>\n"
+    "<i>فیلم بعدی‌ات فقط چند تا کلیک با تو فاصله داره.</i>\n\n"
+    "✨ حال‌وهواتو انتخاب کن تا از بین فیلم‌های TMDb یه پیشنهاد متناسب پیدا کنیم.\n"
+    "🔥 ترندها، 💎 فیلم‌های کمترشناخته‌شده، 🎌 انیمه و 📺 سریال رو کشف کن.\n\n"
+    "<b>ترفند:</b> اسم فیلم یا سریال رو همین‌جا بفرست تا سریع پیداش کنیم.\n"
+    "👇 از منو شروع کن؛ امشب چی می‌بینیم؟"
 )
 
 HELP_TEXT = (
-    "❓ <b>How to use MovieBot</b>\n\n"
-    "🎲 <b>Random Movie</b> — get a surprise pick\n"
-    "🔥 <b>Trending</b> — what's popular this week\n"
-    "⭐ <b>Top Rated</b> — all-time highest rated\n"
-    "🆕 <b>Now Playing</b> — currently in theaters\n"
-    "📅 <b>Upcoming</b> — coming soon\n"
-    "📺 <b>TV Shows</b> — popular series\n"
-    "🎌 <b>Anime</b> — Japanese animation\n"
-    "🎭 <b>Genres</b> — browse by genre\n"
-    "🎬 <b>Collections</b> — Marvel, Pixar, Ghibli, Nolan\n"
-    "🔍 <b>Person Search</b> — actors & directors\n"
-    "❤️ <b>Favorites</b> — movies you've saved\n"
-    "📋 <b>Watchlist</b> — movies to watch later\n"
-    "⭐ <b>Rate</b> — rate any movie 1–10\n"
-    "📜 <b>History</b> — your recent searches\n"
-    "⚙️ <b>Settings</b> — daily recommendations toggle\n"
-    "📊 <b>My Stats</b> — your activity summary\n"
-    "📤 <b>Export</b> — download favorites/watchlist as CSV\n"
-    "🧠 <b>AI Recommend</b> — smart suggestions via Gemini\n\n"
-    "You can also just type any movie title to search for it directly."
+    "❔ <b>راهنمای MovieBot</b>\n\n"
+    "✨ <b>انتخاب با وایب:</b> پیشنهاد فیلم بر اساس حال‌وهوای امشبت و ترکیب ژانر، امتیاز و محبوبیت در TMDb.\n"
+    "🔥 <b>ترندها:</b> فیلم‌ها و سریال‌های محبوب این روزها.\n"
+    "💎 <b>جواهر پنهان:</b> فیلم‌های خوش‌امتیاز و کمترشناخته‌شده.\n"
+    "🎲 <b>سورپرایزم کن:</b> یک انتخاب تصادفی.\n"
+    "🎭 <b>ژانرها:</b> انتخاب مستقیم سبک موردعلاقه.\n"
+    "❤️ <b>علاقه‌مندی‌ها و واچ‌لیست:</b> ذخیره فیلم‌ها برای بعداً.\n"
+    "⭐ <b>امتیازدهی:</b> ثبت امتیاز شخصی برای هر فیلم.\n"
+    "📊 <b>پروفایل سینمایی:</b> آمار فعالیت و سلیقه‌ات.\n\n"
+    "برای جست‌وجو فقط اسم فیلم یا سریال رو ارسال کن. ❤️"
 )
 
 
@@ -1388,12 +1386,12 @@ async def cmd_mystats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     last_search = history[0]["query"] if history else "N/A"
 
     text = (
-        f"📊 <b>Your Stats</b>\n\n"
-        f"❤️ <b>Favorites:</b> {fav_count}\n"
-        f"📋 <b>Watchlist:</b> {wl_count}\n"
-        f"⭐ <b>Ratings given:</b> {rating_count}\n"
-        f"📈 <b>Average rating:</b> {avg_str}\n"
-        f"🔍 <b>Last search:</b> {last_search}\n"
+        f"📊 <b>پروفایل سینمایی تو</b>\n\n"
+        f"❤️ <b>علاقه‌مندی‌ها:</b> {fav_count}\n"
+        f"📌 <b>واچ‌لیست:</b> {wl_count}\n"
+        f"⭐ <b>تعداد امتیازها:</b> {rating_count}\n"
+        f"📈 <b>میانگین امتیاز:</b> {avg_str}\n"
+        f"🔎 <b>آخرین جست‌وجو:</b> {last_search}\n"
     )
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard())
 
@@ -1426,7 +1424,12 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 # --- Shared send helpers ---
 
 async def _send_movie(
-    update_or_query, context: ContextTypes.DEFAULT_TYPE, movie: dict[str, Any], telegram_id: int
+    update_or_query,
+    context: ContextTypes.DEFAULT_TYPE,
+    movie: dict[str, Any],
+    telegram_id: int,
+    refresh_callback: str = "menu:random",
+    refresh_label: str = "🎲 یکی دیگه نشون بده",
 ) -> None:
     tmdb: TMDbClient = context.bot_data["tmdb"]
     db: Database = context.bot_data["db"]
@@ -1451,6 +1454,8 @@ async def _send_movie(
         db.is_favorite(telegram_id, details["id"]),
         db.is_watchlist(telegram_id, details["id"]),
         user_rating,
+        refresh_callback=refresh_callback,
+        refresh_label=refresh_label,
         trailer_url=trailer_url,
     )
     image = poster_url(details)
@@ -1557,19 +1562,20 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 WELCOME_TEXT, parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard()
             )
 
-        elif action == "ai":
-            gemini = context.bot_data.get("gemini")
-            if gemini is None:
-                await query.message.reply_text(
-                    "⚠️ این قابلیت هنوز فعال نشده (کلید GEMINI_API_KEY تنظیم نشده).",
-                    reply_markup=back_to_menu_keyboard(),
-                )
-                return
-            context.user_data["awaiting_ai_recommendation"] = True
+        elif action == "mood":
             await query.message.reply_text(
-                "🧠 چه فیلمی دلت می‌خواد ببینی؟ توضیح بده — مثلاً «یه فیلم علمی-تخیلی "
-                "شبیه اینترستلار» یا «یه کمدی سبک برای شب جمعه»."
+                "🌈 <b>الان چه وایبی داری؟</b>\nیکی رو انتخاب کن تا یه فیلم متناسب پیدا کنیم:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=mood_keyboard(),
             )
+
+        elif action == "hidden_gem":
+            movie = tmdb.get_hidden_gem()
+            if movie is None:
+                await query.message.reply_text("💎 فعلاً جواهر پنهانی پیدا نکردم؛ دوباره امتحان کن.", reply_markup=back_to_menu_keyboard())
+                return
+            await query.message.reply_text("💎 <b>یه جواهر پنهان برای تو پیدا کردم!</b>", parse_mode=ParseMode.HTML)
+            await _send_movie(query, context, movie, telegram_id, refresh_callback="menu:hidden_gem", refresh_label="💎 یکی دیگه پیدا کن")
 
         elif action == "help":
             await query.message.reply_text(
@@ -1699,12 +1705,12 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             avg_str = f"{avg_rating:.1f}/10" if avg_rating else "N/A"
             last_search = history[0]["query"] if history else "N/A"
             text = (
-                f"📊 <b>Your Stats</b>\n\n"
-                f"❤️ <b>Favorites:</b> {fav_count}\n"
-                f"📋 <b>Watchlist:</b> {wl_count}\n"
-                f"⭐ <b>Ratings given:</b> {rating_count}\n"
-                f"📈 <b>Average rating:</b> {avg_str}\n"
-                f"🔍 <b>Last search:</b> {last_search}\n"
+                f"📊 <b>پروفایل سینمایی تو</b>\n\n"
+                f"❤️ <b>علاقه‌مندی‌ها:</b> {fav_count}\n"
+                f"📌 <b>واچ‌لیست:</b> {wl_count}\n"
+                f"⭐ <b>تعداد امتیازها:</b> {rating_count}\n"
+                f"📈 <b>میانگین امتیاز:</b> {avg_str}\n"
+                f"🔎 <b>آخرین جست‌وجو:</b> {last_search}\n"
             )
             await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard())
 
@@ -1938,6 +1944,38 @@ async def on_genre_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await _send_movie(query, context, movie, telegram_id)
 
 
+async def on_mood_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    mood_key = query.data.split(":", 1)[1]
+    mood = MOODS.get(mood_key)
+    if mood is None:
+        await query.message.reply_text("این انتخاب معتبر نیست؛ دوباره وایبت رو انتخاب کن.", reply_markup=mood_keyboard())
+        return
+
+    tmdb: TMDbClient = context.bot_data["tmdb"]
+    try:
+        movie = tmdb.get_random_by_mood(mood["genres"], mood["rating"])
+    except TMDbError as exc:
+        log.error("Mood discovery failed for mood=%s: %s", mood_key, exc)
+        await query.message.reply_text("⚠️ سرویس فیلم موقتاً در دسترس نیست. کمی بعد دوباره امتحان کن.")
+        return
+
+    if movie is None:
+        await query.message.reply_text("برای این وایب فعلاً فیلمی پیدا نشد؛ یه حال‌وهوای دیگه رو امتحان کن.", reply_markup=mood_keyboard())
+        return
+
+    await query.message.reply_text(
+        f"{mood['emoji']} <b>وایب انتخابی تو: {mood['title']}</b>",
+        parse_mode=ParseMode.HTML,
+    )
+    await _send_movie(
+        query, context, movie, query.from_user.id,
+        refresh_callback=f"mood:{mood_key}",
+        refresh_label="🔁 یه پیشنهاد دیگه با همین وایب",
+    )
+
+
 async def on_collection_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
@@ -2160,41 +2198,6 @@ async def on_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"📢 Broadcast complete.\n✅ Sent: {sent}\n❌ Failed: {failed}",
             reply_markup=back_to_menu_keyboard(),
         )
-        return
-
-    # Handle AI recommendation
-    if context.user_data.get("awaiting_ai_recommendation"):
-        context.user_data["awaiting_ai_recommendation"] = False
-        gemini: Optional[GeminiClient] = context.bot_data.get("gemini")
-
-        try:
-            suggested_title = gemini.suggest_movie_title(query_text)
-        except GeminiError as exc:
-            log.error("Gemini suggestion failed: %s", exc)
-            await update.message.reply_text(
-                "⚠️ پیشنهاد هوشمند موقتاً در دسترس نیست، بعداً دوباره امتحان کن."
-            )
-            return
-
-        try:
-            data = tmdb.search_movies(suggested_title)
-        except TMDbError as exc:
-            log.error("TMDb search failed for AI suggestion='%s': %s", suggested_title, exc)
-            await update.message.reply_text("⚠️ Search is temporarily unavailable. Please try again shortly.")
-            return
-
-        results = data.get("results", [])
-        if not results:
-            await update.message.reply_text(
-                f"😕 برای پیشنهاد «{suggested_title}» چیزی روی TMDb پیدا نشد.",
-                reply_markup=back_to_menu_keyboard(),
-            )
-            return
-
-        await update.message.reply_text(
-            f"🧠 <b>پیشنهاد هوشمند:</b> {_e(suggested_title)}", parse_mode=ParseMode.HTML
-        )
-        await _send_movie(update, context, results[0], telegram_id)
         return
 
     # Handle person search
@@ -2438,10 +2441,6 @@ def build_application(config: Config) -> Application:
     application.bot_data["config"] = config
     application.bot_data["db"] = Database(DB_PATH)
     application.bot_data["tmdb"] = TMDbClient(config.tmdb_api_key)
-    application.bot_data["gemini"] = (
-        GeminiClient(config.gemini_api_key) if config.gemini_api_key else None
-    )
-
     # Commands
     application.add_handler(CommandHandler("start", cmd_start))
     application.add_handler(CommandHandler("help", cmd_help))
@@ -2462,6 +2461,7 @@ def build_application(config: Config) -> Application:
     application.add_handler(CallbackQueryHandler(on_recommendation_button, pattern=r"^rec:"))
     application.add_handler(CallbackQueryHandler(on_reviews_button, pattern=r"^reviews:"))
     application.add_handler(CallbackQueryHandler(on_genre_button, pattern=r"^genre:"))
+    application.add_handler(CallbackQueryHandler(on_mood_button, pattern=r"^mood:"))
     application.add_handler(CallbackQueryHandler(on_collection_button, pattern=r"^collection:"))
     application.add_handler(CallbackQueryHandler(on_view_button, pattern=r"^view:"))
     application.add_handler(CallbackQueryHandler(on_view_tv_button, pattern=r"^viewtv:"))
