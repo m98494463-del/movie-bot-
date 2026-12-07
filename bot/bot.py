@@ -777,11 +777,17 @@ class TMDbClient:
             params.update({"certification_country": "US", "certification.lte": "PG", "include_adult": "false"})
         return self._discover_random(**params)
 
-    def get_random_by_company(self, company_id: str) -> Optional[dict[str, Any]]:
-        return self._discover_random(with_companies=company_id)
+    def get_random_by_company(self, company_id: str, family_mode: bool = False) -> Optional[dict[str, Any]]:
+        params: dict[str, Any] = {"with_companies": company_id}
+        if family_mode:
+            params.update({"certification_country": "US", "certification.lte": "PG", "include_adult": "false"})
+        return self._discover_random(**params)
 
-    def get_random_by_crew(self, person_id: str) -> Optional[dict[str, Any]]:
-        return self._discover_random(with_crew=person_id)
+    def get_random_by_crew(self, person_id: str, family_mode: bool = False) -> Optional[dict[str, Any]]:
+        params: dict[str, Any] = {"with_crew": person_id}
+        if family_mode:
+            params.update({"certification_country": "US", "certification.lte": "PG", "include_adult": "false"})
+        return self._discover_random(**params)
 
     def get_random_by_year(self, year: str) -> Optional[dict[str, Any]]:
         return self._discover_random(primary_release_year=year)
@@ -1798,6 +1804,8 @@ async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYP
 
     telegram_id = update.effective_user.id
     tmdb: TMDbClient = context.bot_data["tmdb"]
+    db: Database = context.bot_data["db"]
+    family_mode = bool(db.get_user_settings(telegram_id)["family_mode"])
 
     try:
         if action == "home":
@@ -1818,7 +1826,10 @@ async def on_navigation_button(update: Update, context: ContextTypes.DEFAULT_TYP
                 reply_markup=navigation_keyboard(),
             )
         elif action == "trending":
-            movies = (await asyncio.to_thread(tmdb.get_trending, "movie", "week"))[:8]
+            movies = (await asyncio.to_thread(tmdb.get_trending, "movie", "week"))[:30]
+            if family_mode:
+                movies = await asyncio.to_thread(tmdb.filter_family_movies, movies)
+            movies = movies[:8]
             if not movies:
                 await message.reply_text("فعلاً فیلم ترندی پیدا نشد.")
                 return
@@ -2467,6 +2478,14 @@ async def on_view_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         log.error("Failed to fetch movie details for view id=%s: %s", movie_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
         return
+    db: Database = context.bot_data["db"]
+    if db.get_user_settings(telegram_id)["family_mode"] and not _has_family_movie_rating(
+        movie.get("release_dates", {}).get("results", [])
+    ):
+        await query.message.reply_text(
+            "🔞 این عنوان رده‌بندی تأییدشده مناسب خانواده ندارد یا اطلاعات سنی آن ثبت نشده است؛ در حالت خانوادگی نمایش داده نمی‌شود."
+        )
+        return
 
     await _send_movie(query, context, movie, telegram_id)
 
@@ -2520,6 +2539,14 @@ async def on_view_tv_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     except TMDbError as exc:
         log.error("Failed to fetch TV details for id=%s: %s", tv_id, exc)
         await query.message.reply_text("⚠️ سرویس موقتاً در دسترس نیست.")
+        return
+    db: Database = context.bot_data["db"]
+    if db.get_user_settings(query.from_user.id)["family_mode"] and not _has_family_tv_rating(
+        show.get("content_ratings", {}).get("results", [])
+    ):
+        await query.message.reply_text(
+            "🔞 این سریال رده‌بندی تأییدشده مناسب خانواده ندارد یا رده سنی آن مشخص نیست."
+        )
         return
 
     await _send_tv_or_anime(query, context, show, "tv", refresh_action="menu:tv", refresh_label="🔄 سریال دیگر")
@@ -2914,42 +2941,34 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 # =========================================================================
 
 async def daily_recommendation_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Sends a daily random movie recommendation to subscribed users."""
+    """Send a daily recommendation respecting each user's family filter."""
     db: Database = context.bot_data["db"]
     tmdb: TMDbClient = context.bot_data["tmdb"]
     users = db.get_users_with_daily_enabled()
 
-    if not users:
-        return
-
-    movie = await asyncio.to_thread(tmdb.get_random_movie, family_mode)
-    if movie is None:
-        return
-
-    try:
-        details = await asyncio.to_thread(tmdb.get_movie_details, movie["id"])
-    except TMDbError:
-        details = movie
-
-    caption = format_movie_caption(details)
-    image = poster_url(details)
-
     for uid in users:
+        settings = db.get_user_settings(uid)
+        family_mode = bool(settings["family_mode"])
         try:
+            movie = await asyncio.to_thread(tmdb.get_random_movie, family_mode)
+            if movie is None:
+                continue
+            details = await asyncio.to_thread(tmdb.get_movie_details, movie["id"])
+            if family_mode and not _has_family_movie_rating(
+                details.get("release_dates", {}).get("results", [])
+            ):
+                continue
+            caption = format_movie_caption(details)
+            image = poster_url(details)
             if image:
                 await context.bot.send_photo(
-                    chat_id=uid,
-                    photo=image,
-                    caption=caption,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=back_to_menu_keyboard(),
+                    chat_id=uid, photo=image, caption=caption,
+                    parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard(),
                 )
             else:
                 await context.bot.send_message(
-                    chat_id=uid,
-                    text=caption,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=back_to_menu_keyboard(),
+                    chat_id=uid, text=caption,
+                    parse_mode=ParseMode.HTML, reply_markup=back_to_menu_keyboard(),
                 )
         except Exception as exc:
             log.warning("Daily recommendation failed for user %s: %s", uid, exc)
