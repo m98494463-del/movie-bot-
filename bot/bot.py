@@ -1158,16 +1158,26 @@ def get_youtube_trailer(item: dict[str, Any]) -> Optional[str]:
 # =========================================================================
 
 GENRES: list[tuple[str, str]] = [
-    ("28", "🎬 اکشن"),
-    ("35", "😂 کمدی"),
-    ("27", "👻 ترسناک"),
-    ("10749", "❤️ عاشقانه"),
-    ("878", "🚀 علمی-تخیلی"),
-    ("16", "🎨 انیمیشن"),
-    ("18", "🎭 درام"),
-    ("53", "🔪 هیجانی"),
-    ("12", "🗺 ماجراجویی"),
-    ("80", "🕵️ جنایی"),
+    ("28", "⚔️ اکشن"), ("12", "🧭 ماجراجویی"),
+    ("16", "🎨 انیمیشن"), ("35", "😂 کمدی"),
+    ("80", "🕵️ جنایی"), ("99", "🎞 مستند"),
+    ("18", "🎭 درام"), ("10751", "👨‍👩‍👧‍👦 خانوادگی"),
+    ("14", "🐉 فانتزی"), ("36", "🏛 تاریخی"),
+    ("27", "👻 ترسناک"), ("10402", "🎵 موسیقی"),
+    ("9648", "🧩 معمایی"), ("10749", "❤️ عاشقانه"),
+    ("878", "🚀 علمی‌تخیلی"), ("53", "🔪 دلهره‌آور"),
+    ("10752", "🪖 جنگی"), ("37", "🤠 وسترن"),
+]
+
+ANIME_GENRES: list[tuple[str, str]] = [
+    ("16", "🌸 همه انیمه‌ها"),
+    ("16,10759", "⚔️ اکشن و ماجراجویی"),
+    ("16,35", "😂 کمدی"),
+    ("16,18", "🎭 درام و احساسی"),
+    ("16,10765", "🐉 فانتزی و علمی‌تخیلی"),
+    ("16,9648", "🧩 معمایی"),
+    ("16,10751", "👨‍👩‍👧‍👦 خانوادگی"),
+    ("16,80", "🕵️ جنایی"),
 ]
 
 COLLECTIONS: list[tuple[str, str, str]] = [
@@ -1208,6 +1218,10 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton("📺 سریال", callback_data="menu:tv"),
             InlineKeyboardButton("🎌 انیمه", callback_data="menu:anime"),
+        ],
+        [
+            InlineKeyboardButton("🎯 چالش سینمایی", callback_data="menu:quiz"),
+            InlineKeyboardButton("💎 سرگرمی و کشف", callback_data="menu:hidden_gem"),
         ],
         [
             InlineKeyboardButton("❤️ علاقه‌مندی‌ها", callback_data="menu:favorites"),
@@ -1277,6 +1291,30 @@ def genres_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(label, callback_data=f"genre:{gid}") for gid, label in pair]
         )
     rows.append([InlineKeyboardButton("⬅ Main Menu", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def anime_genres_keyboard() -> InlineKeyboardMarkup:
+    rows = []
+    for i in range(0, len(ANIME_GENRES), 2):
+        rows.append([
+            InlineKeyboardButton(label, callback_data=f"animegenre:{genre_id}")
+            for genre_id, label in ANIME_GENRES[i:i + 2]
+        ])
+    rows.append([InlineKeyboardButton("⬅️ منوی اصلی", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def quiz_keyboard(correct_id: int, options: list[dict[str, Any]]) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(
+            f"{index}. {item.get('title') or item.get('original_title') or 'بدون عنوان'}",
+            callback_data=f"quiz:{correct_id}:{item['id']}",
+        )]
+        for index, item in enumerate(options, 1)
+    ]
+    rows.append([InlineKeyboardButton("🔄 سؤال تازه", callback_data="menu:quiz")])
+    rows.append([InlineKeyboardButton("🏠 خانه", callback_data="menu:home")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -1439,14 +1477,18 @@ def seasons_keyboard(tv_id: int, seasons: list[dict[str, Any]]) -> InlineKeyboar
     return InlineKeyboardMarkup(buttons)
 
 
-def settings_keyboard(lang: str, daily: int, adult_filter: int = 1) -> InlineKeyboardMarkup:
-    daily_label = "🔔 Daily: ON" if daily else "🔕 Daily: OFF"
+def settings_keyboard(
+    lang: str, daily: int, adult_filter: int = 1, family_mode: int = 0
+) -> InlineKeyboardMarkup:
+    daily_label = "🔔 پیشنهاد روزانه: روشن" if daily else "🔕 پیشنهاد روزانه: خاموش"
     adult_label = "🔞 محتوای بزرگسال: مسدود" if adult_filter else "🔞 محتوای بزرگسال: آزاد"
+    family_label = "👨‍👩‍👧‍👦 تماشای خانوادگی: روشن" if family_mode else "👨‍👩‍👧‍👦 تماشای خانوادگی: خاموش"
     buttons = [
         [InlineKeyboardButton(daily_label, callback_data="toggle:daily")],
         [InlineKeyboardButton(adult_label, callback_data="toggle:adult")],
-        [InlineKeyboardButton("🗑 Clear History", callback_data="clear:history")],
-        [InlineKeyboardButton("⬅ Main Menu", callback_data="menu:home")],
+        [InlineKeyboardButton(family_label, callback_data="toggle:family")],
+        [InlineKeyboardButton("🗑 پاک کردن تاریخچه", callback_data="clear:history")],
+        [InlineKeyboardButton("⬅️ منوی اصلی", callback_data="menu:home")],
     ]
     return InlineKeyboardMarkup(buttons)
 
@@ -1546,7 +1588,7 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(
         "⚙️ <b>Settings</b>",
         parse_mode=ParseMode.HTML,
-        reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"]),
+        reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"], settings["family_mode"]),
     )
 
 
@@ -1687,13 +1729,13 @@ async def _send_tv_or_anime(
     tmdb: TMDbClient = context.bot_data["tmdb"]
 
     try:
-        details = await asyncio.to_thread(tmdb.get_tv_details, item["id"]) if media_type == "tv" else item
+        details = await asyncio.to_thread(tmdb.get_tv_details, item["id"]) if media_type in ("tv", "anime_tv") else item
     except TMDbError as exc:
         log.error("Failed to fetch TV details for id=%s: %s", item.get("id"), exc)
         details = item
 
     caption = format_movie_caption(details, media_type=media_type)
-    keyboard = tv_actions_keyboard(details["id"], refresh_callback=f"menu:{refresh_action}", refresh_label=refresh_label)
+    keyboard = tv_actions_keyboard(details["id"], refresh_callback=refresh_action, refresh_label=refresh_label)
     image = poster_url(details)
 
     chat = update_or_query.effective_chat if hasattr(update_or_query, "effective_chat") else None
@@ -1938,7 +1980,7 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await query.message.reply_text(
                 "⚙️ <b>Settings</b>",
                 parse_mode=ParseMode.HTML,
-                reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"]),
+                reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"], settings["family_mode"]),
             )
 
         elif action == "person":
@@ -2505,7 +2547,7 @@ async def on_settings_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await query.message.reply_text(
             "⚙️ <b>تنظیمات ذخیره شد.</b>",
             parse_mode=ParseMode.HTML,
-            reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"]),
+            reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"], settings["family_mode"]),
         )
     elif action == "adult":
         settings = db.get_user_settings(telegram_id)
@@ -2516,7 +2558,7 @@ async def on_settings_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await query.message.reply_text(
             "⚙️ <b>تنظیمات ذخیره شد.</b>",
             parse_mode=ParseMode.HTML,
-            reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"]),
+            reply_markup=settings_keyboard(settings["language"], settings["daily_recommendation"], settings["adult_filter"], settings["family_mode"]),
         )
     elif action == "history":
         db.clear_search_history(telegram_id)
