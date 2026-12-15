@@ -37,6 +37,8 @@ import random
 import sqlite3
 import sys
 import time
+from collections import OrderedDict
+from threading import RLock
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,7 +46,21 @@ from typing import Any, Iterator, Optional
 
 import requests
 from dotenv import load_dotenv
+
+import sys
+from pathlib import Path as _Path
+
+sys.path.insert(0, str(_Path(__file__).resolve().parent))
+try:
+    import swipe
+except ImportError:
+    swipe = None  # type: ignore[assignment]
+try:
+    import post
+except ImportError:
+    post = None  # type: ignore[assignment]
 from telegram import (
+    WebAppInfo,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
@@ -53,7 +69,7 @@ from telegram import (
     InputTextMessageContent,
 )
 from telegram.constants import ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, Conflict
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -79,7 +95,7 @@ LOGS_DIR.mkdir(exist_ok=True)
 DB_PATH = DATA_DIR / "movie_bot.db"
 LOG_PATH = LOGS_DIR / "bot.log"
 
-__version__ = "4.3.0"
+__version__ = "4.3.1"
 
 BOT_USERNAME = ""
 
@@ -495,29 +511,41 @@ class Database:
 # =========================================================================
 
 class SimpleCache:
-    """In-memory TTL cache for TMDb responses."""
+    """Bounded, thread-safe TTL/LRU cache for TMDb responses."""
 
-    def __init__(self, ttl_seconds: int = 300):
-        self._ttl = ttl_seconds
-        self._store: dict[str, tuple[float, Any]] = {}
+    def __init__(self, ttl_seconds: int = 300, max_entries: int = 512):
+        self._ttl = max(1, int(ttl_seconds))
+        self._max_entries = max(1, int(max_entries))
+        self._store: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+        self._lock = RLock()
 
     def _key(self, *parts: Any) -> str:
-        return ":".join(str(p) for p in parts)
+        return repr(parts)
 
     def get(self, *parts: Any) -> Any:
         key = self._key(*parts)
-        if key in self._store:
-            ts, data = self._store[key]
-            if time.time() - ts < self._ttl:
-                return data
-            del self._store[key]
-        return None
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                return None
+            timestamp, data = entry
+            if time.monotonic() - timestamp >= self._ttl:
+                self._store.pop(key, None)
+                return None
+            self._store.move_to_end(key)
+            return data
 
     def set(self, data: Any, *parts: Any) -> None:
-        self._store[self._key(*parts)] = (time.time(), data)
+        key = self._key(*parts)
+        with self._lock:
+            self._store[key] = (time.monotonic(), data)
+            self._store.move_to_end(key)
+            while len(self._store) > self._max_entries:
+                self._store.popitem(last=False)
 
     def clear(self) -> None:
-        self._store.clear()
+        with self._lock:
+            self._store.clear()
 
 
 # =========================================================================
@@ -541,7 +569,11 @@ class TMDbClient:
     def __init__(self, api_key: str) -> None:
         self._api_key = api_key
         self._session = requests.Session()
-        self._cache = SimpleCache(ttl_seconds=300)
+        self._cache = SimpleCache(ttl_seconds=300, max_entries=512)
+
+    def close(self) -> None:
+        """Close the requests connection pool during application shutdown."""
+        self._session.close()
 
     def _get(self, path: str, params: Optional[dict[str, Any]] = None, use_cache: bool = True) -> dict[str, Any]:
         params = dict(params or {})
@@ -560,14 +592,36 @@ class TMDbClient:
                 response = self._session.get(
                     f"{TMDB_BASE_URL}{path}", params=params, timeout=REQUEST_TIMEOUT
                 )
+                if response.status_code == 429:
+                    last_error = requests.HTTPError("TMDb rate limit reached", response=response)
+                    if attempt > MAX_RETRIES:
+                        break
+                    retry_after = response.headers.get("Retry-After", "")
+                    try:
+                        delay = min(max(float(retry_after), 0.5), 30.0)
+                    except (TypeError, ValueError):
+                        delay = min(0.75 * (2 ** (attempt - 1)), 8.0)
+                    time.sleep(delay)
+                    continue
+
                 response.raise_for_status()
                 data = response.json()
                 if use_cache:
                     self._cache.set(data, path, sorted(params.items()))
                 return data
+            except requests.HTTPError as exc:
+                last_error = exc
+                status = exc.response.status_code if exc.response is not None else None
+                if status is not None and status < 500 or attempt > MAX_RETRIES:
+                    break
+                time.sleep(min(0.5 * (2 ** (attempt - 1)), 8.0))
             except (requests.RequestException, ValueError) as exc:
                 last_error = exc
                 log.warning("TMDb request failed (attempt %s): %s", attempt, exc)
+                if attempt > MAX_RETRIES:
+                    break
+                time.sleep(min(0.5 * (2 ** (attempt - 1)), 8.0))
+        log.error("TMDb request to %s failed after %s attempts", path, MAX_RETRIES + 1)
         raise TMDbError(f"TMDb request to {path} failed after retries") from last_error
 
     def _with_overview_fallback(self, path: str, details: dict[str, Any]) -> dict[str, Any]:
@@ -1251,6 +1305,7 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("🔥 ترندهای داغ", callback_data="menu:trending"),
             InlineKeyboardButton("✨ انتخاب با وایب", callback_data="menu:mood"),
         ],
+        [InlineKeyboardButton("💘 سوایپ فیلم (جدید)", callback_data="sw:start")],
         [
             InlineKeyboardButton("🎲 سورپرایزم کن", callback_data="menu:random"),
             InlineKeyboardButton("💎 جواهر پنهان", callback_data="menu:hidden_gem"),
@@ -1288,6 +1343,12 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("❔ راهنما", callback_data="menu:help"),
         ],
     ]
+    webapp_url = os.getenv("WEBAPP_URL", "").strip()
+    if webapp_url:
+        if webapp_url.startswith("https://"):
+            buttons.insert(0, [InlineKeyboardButton("🌐 باز کردن اپ سینما", web_app=WebAppInfo(url=webapp_url))])
+        else:
+            log.warning("WEBAPP_URL must use HTTPS; Mini App button was not added.")
     return InlineKeyboardMarkup(buttons)
 
 def navigation_keyboard() -> ReplyKeyboardMarkup:
@@ -2986,7 +3047,6 @@ async def on_search_page_button(update: Update, context: ContextTypes.DEFAULT_TY
             reply_markup=back_to_menu_keyboard(),
         )
         return
-
     user_settings = db.get_user_settings(query.from_user.id)
     allow_adult = not user_settings["adult_filter"] if user_settings else False
 
@@ -3102,6 +3162,12 @@ async def on_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 # --- Error handler ---
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if isinstance(context.error, Conflict):
+        log.warning("Another instance is running with this BOT_TOKEN. Stop the other one.")
+        return
+    if isinstance(context.error, BadRequest) and "query is too old" in str(context.error).lower():
+        log.info("Ignored an expired callback/inline query.")
+        return
     log.error("Unhandled exception while processing update: %s", context.error, exc_info=context.error)
     if isinstance(update, Update):
         callback = update.callback_query
@@ -3178,6 +3244,16 @@ async def post_init(application: Application) -> None:
         log.exception("Could not resolve bot username; post footer will be omitted.")
 
 
+async def post_shutdown(application: Application) -> None:
+    """Close the TMDb HTTP session cleanly when the bot stops."""
+    tmdb_client = application.bot_data.get("tmdb")
+    if tmdb_client is not None:
+        try:
+            await asyncio.to_thread(tmdb_client.close)
+        except Exception:
+            log.exception("Could not close the TMDb HTTP session cleanly.")
+
+
 def build_application(config: Config) -> Application:
     application = (
         Application.builder()
@@ -3191,12 +3267,23 @@ def build_application(config: Config) -> Application:
         .get_updates_write_timeout(30)
         .get_updates_pool_timeout(30)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
 
     application.bot_data["config"] = config
     application.bot_data["db"] = Database(DB_PATH)
     application.bot_data["tmdb"] = TMDbClient(config.tmdb_api_key)
+    if swipe is not None:
+        swipe.register(application)
+    else:
+        log.warning("swipe module not found — /swipe command disabled")
+
+    if post is not None:
+        post.register(application)
+    else:
+        log.warning("post module not found — optional posting commands are disabled")
+
     # Commands
     application.add_handler(CommandHandler("start", cmd_start))
     application.add_handler(CommandHandler("help", cmd_help))
