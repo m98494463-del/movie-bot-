@@ -1,0 +1,25 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+.dev.vars
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime state and logs
+bot/data/*.db
+bot/data/*.sqlite*
+bot/logs/*.log
+
+# Cloudflare / Node tooling
+.wrangler/
+node_modules/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
